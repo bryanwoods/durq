@@ -3,6 +3,28 @@ namespace durq
 /// A durable job queue whose guarantees are checked by deterministic simulation.
 @derive(cli.Command)
 priv enum Args {
+    /// Serve a queue directory over HTTP on 127.0.0.1.
+    Serve {
+        @cli.Command(help: "queue directory, created if missing") dir: str,
+        @cli.Command(default: "7070", help: "port (0 picks a free one)") port: u16,
+        @cli.Command(default: "0", value_name: "N", help: "requests handled at once (0 = as many as this machine allows)") workers: u64,
+        @cli.Command(default: "67108864", value_name: "N", help: "start a new log file past this size") segment_bytes: u64,
+        @cli.Command(default: "4194304", value_name: "N", help: "never compact a log smaller than this") compact_min_bytes: u64,
+    },
+    /// Add one job directly to a queue directory. The server must not be running on it.
+    Enqueue {
+        @cli.Command(help: "queue directory, created if missing") dir: str,
+        @cli.Command(help: "queue name") queue: str,
+        @cli.Command(default: "5", value_name: "N", help: "deliveries before the job is dead") max_attempts: u32,
+        @cli.Command(positional: true, help: "job contents") payload: str,
+    },
+    /// Measure throughput and latency on this machine's disk.
+    Bench {
+        @cli.Command(help: "directory to create and fill with test data") dir: str,
+        @cli.Command(default: "256", value_name: "N", help: "operations per fsync") batch: u64,
+        @cli.Command(default: "10", value_name: "S", help: "seconds per measurement") seconds: u64,
+        @cli.Command(default: "256", value_name: "N", help: "payload size") bytes: u64,
+    },
     /// Decode a queue directory and check every CRC. Changes nothing.
     Inspect {
         @cli.Command(help: "queue directory") dir: str,
@@ -30,19 +52,39 @@ priv struct Usage { priv why: str }
 priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, RealDisk } {
+    provide { std.tasks.PoolTasks, RealDisk, RealClock, RealRandom } {
         let args: Args = try { cli.try_parse_env_as<Args>("durq", "")? } catch { u => return cli.report(u) }
         try {
             match args {
+                .Serve { dir, port, workers, segment_bytes, compact_min_bytes } =>
+                    serve(dir, port, workers, Config { segment_bytes, compact_min_bytes })?,
+                .Enqueue { dir, queue, max_attempts, payload } => add(dir, queue, max_attempts, payload)?,
+                .Bench { dir, batch, seconds, bytes } => bench(dir, batch, seconds, bytes)?,
                 .Inspect { dir, records } => inspect(dir, records)?,
                 .Sim(a) => simulate(a)?,
             }
         } catch {
+            ServeError { why } => { std.sys.Stdio.eprintln("durq: $why"); 1 },
+            durq.log.Corrupt { file, why } => { std.sys.Stdio.eprintln("durq: the log is damaged. $file: $why"); 1 },
+            durq.QueueFailed {} => { std.sys.Stdio.eprintln("durq: the disk failed; nothing more was written"); 1 },
+            durq.core.Reject.TooLarge => { std.sys.Stdio.eprintln("durq: queue names are at most 128 bytes and payloads 1 MiB"); 2 },
+            durq.core.Reject.BadAttempts => { std.sys.Stdio.eprintln("durq: --max-attempts must be at least 1"); 2 },
+            durq.core.Reject.StaleLease | durq.core.Reject.Unsupported => { std.sys.Stdio.eprintln("durq: refused"); 2 },
             Usage { why } => { std.sys.Stdio.eprintln("durq: $why"); 2 },
             IoError { op, path, why } => { std.sys.Stdio.eprintln("durq: $op $path: $why"); 1 },
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("durq: $path: $kind"); 1 },
         }
     }
+}
+
+priv fn add(dir: str, queue: str, max_attempts: u32, payload: str) -> u8
+    needs { Disk, Clock, Random, std.sys.Stdio }
+    fails { IoError, durq.log.Corrupt, durq.core.Reject, QueueFailed, std.sys.IoError } {
+    let q = Queue.open(dir, Config { batch_ns: 0 })?
+    defer q.abandon()
+    let id = q.enqueue(queue, std.bytes.of_str(payload), EnqueueOpts { max_attempts })?
+    say("$id")?
+    0
 }
 
 priv fn inspect(dir: str, records: bool) -> u8 needs { Disk, std.sys.Stdio } fails { IoError, std.sys.IoError } {

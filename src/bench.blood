@@ -1,0 +1,61 @@
+/// One thread stages `batch` operations, commits, and repeats: the queue's cost at a given number of
+/// operations per fsync, without HTTP or thread scheduling in the way.
+namespace durq
+
+priv fn percentile(sorted: Vec<u64>, per_mille: u64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    sorted[std.num.min(sorted.len() * per_mille / 1000, sorted.len() - 1)]
+}
+
+priv fn report(what: str, batch: u64, ops: u64, took: u64, mut lat: Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    lat.sort()
+    let rate = if took == 0 { 0 } else { ops * 1000000 / (took / 1000) }
+    std.sys.Stdio.write_out("$what batch=$batch ops=$ops per_sec=$rate p50_us=${percentile(lat, 500) / 1000} p99_us=${percentile(lat, 990) / 1000}\n")?
+}
+
+/// Runs enqueue for `seconds`, then lease plus ack on those jobs for up to `seconds`.
+pub fn bench(dir: str, batch: u64, seconds: u64, bytes: u64) -> u8
+    needs { Disk, Clock, Random, std.sys.Stdio }
+    fails { IoError, durq.log.Corrupt, durq.core.Reject, QueueFailed, std.sys.IoError } {
+    let existing: Vec<str> = Disk.list(dir) ?? []
+    if existing.len() > 0 { fail IoError { op: "bench", path: dir.clone(), why: "directory is not empty" } }
+    let q = Queue.open(dir, Config { batch_ns: 0 })?
+    defer q.abandon()
+    let payload: Vec<u8> = [120u8 for _ in 0..bytes]
+    let limit = seconds * 1000000000
+
+    let lat: Vec<u64> = []
+    let began = Clock.mono_now()
+    let starts: Vec<u64> = []
+    let made: u64 = 0
+    while Clock.mono_now() - began < limit {
+        starts.clear()
+        for _ in 0..batch { starts.push(Clock.mono_now()); let _ = q.submit_enqueue("bench", payload, EnqueueOpts {})? }
+        q.commit()?
+        let now = Clock.mono_now()
+        for s in starts { lat.push(now - s) }
+        made += batch
+    }
+    report("enqueue  ", batch, made, Clock.mono_now() - began, mut lat)?
+
+    // One operation here is a lease and its ack, each made durable: two fsyncs per batch.
+    lat.clear()
+    let done: u64 = 0
+    let began2 = Clock.mono_now()
+    while Clock.mono_now() - began2 < limit && done + batch <= made {
+        starts.clear()
+        let tokens: Vec<durq.core.Token> = []
+        for _ in 0..batch {
+            starts.push(Clock.mono_now())
+            for l in q.submit_lease("bench", 1, 600000000000)?.value { tokens.push(l.token) }
+        }
+        q.commit()?
+        for t in tokens { let _ = q.submit_ack(t)? }
+        q.commit()?
+        let now = Clock.mono_now()
+        for s in starts { lat.push(now - s) }
+        done += tokens.len()
+    }
+    report("lease+ack", batch, done, Clock.mono_now() - began2, mut lat)?
+    0
+}

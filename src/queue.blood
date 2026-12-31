@@ -39,7 +39,7 @@ priv struct Mem {
     priv failed: Option<str>,
 }
 
-pub linear struct Queue {
+pub struct Queue {
     priv mem: std.sync.Mutex<Mem>,
     priv io: std.sync.Mutex<durq.log.Writer>,
     priv cfg: Config,

@@ -1,0 +1,181 @@
+/// The HTTP wrapper. Requests run on worker threads, so that callers waiting for the disk share one
+/// fsync instead of queueing behind each other on the connection thread.
+namespace durq
+
+@derive(std.Json)
+pub struct NewJob { pub payload: str, pub run_at_ms: Option<i64> = .None, pub max_attempts: u32 = 5 }
+@derive(std.Json)
+pub struct JobId { pub id: u64 }
+@derive(std.Json)
+pub struct LeaseReq { pub max: u64 = 1, pub lease_ms: u64 = 30000 }
+@derive(std.Json)
+pub struct LeasedJob { pub id: u64, pub attempt: u32, pub payload: str }
+@derive(std.Json)
+pub struct LeasedJobs { pub jobs: Vec<LeasedJob> }
+@derive(std.Json)
+pub struct AckReq { pub attempt: u32 }
+@derive(std.Json)
+pub struct NackReq { pub attempt: u32, pub retry_ms: Option<u64> = .None }
+@derive(std.Json)
+pub struct ExtendReq { pub attempt: u32, pub by_ms: u64 }
+@derive(std.Json)
+pub struct QueueStats { pub ready: u64, pub leased: u64, pub dead: u64, pub done: u64 }
+
+/// Keeps one answer under the response limit even if every job is as large as allowed.
+priv const MAX_JOBS: u64 = 64
+priv const MAX_ANSWER: u64 = 134217728
+priv const MAX_BODY: u64 = 2097152
+
+priv const ENQUEUE: u32 = 1
+priv const LEASE: u32 = 2
+priv const ACK: u32 = 3
+priv const NACK: u32 = 4
+priv const EXTEND: u32 = 5
+priv const STATS: u32 = 6
+priv const DEAD: u32 = 7
+
+pub struct ServeError { pub why: str }
+
+priv struct BadRequest { priv why: str }
+
+priv layer Routes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let plan = http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) }
+        b.add_with_plan(.Post, "/queues/{q}/jobs", ENQUEUE, plan)?
+        b.add_with_plan(.Post, "/queues/{q}/lease", LEASE, plan)?
+        b.add_with_plan(.Post, "/jobs/{id}/ack", ACK, plan)?
+        b.add_with_plan(.Post, "/jobs/{id}/nack", NACK, plan)?
+        b.add_with_plan(.Post, "/jobs/{id}/extend", EXTEND, plan)?
+        b.add_with_plan(.Get, "/queues/{q}/stats", STATS, plan)?
+        b.add_with_plan(.Get, "/queues/{q}/dead", DEAD, plan)?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.status_json(if meta.match_status == 0 { 404 } else { meta.match_status }))
+    }
+}
+
+/// A counted handle, because worker threads may only hold what is safe to share.
+priv struct Handle { priv q: std.sync.Shared<Queue> }
+
+priv layer Handler(h: Handle): http.WorkerHandler needs { Disk, Clock, Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(std.sync.Shared.with(h.q) { q => answer(q, meta.route_id, req) })
+    }
+}
+
+priv fn answer(q: Queue, route: u32, req: http.Request) -> http.Response needs { Disk, Clock, Random } {
+    try { act(q, route, req)? } catch {
+        BadRequest { why } => http.Response.error_json(400, "bad_request", why),
+        durq.core.Reject.StaleLease => http.Response.error_json(409, "stale_lease", "another delivery of this job has started, or it is finished"),
+        durq.core.Reject.TooLarge => http.Response.error_json(413, "too_large", "queue names are at most 128 bytes and payloads 1 MiB"),
+        durq.core.Reject.BadAttempts => http.Response.error_json(400, "bad_request", "max_attempts must be at least 1"),
+        durq.core.Reject.Unsupported => http.Response.error_json(400, "unsupported", "not implemented"),
+        QueueFailed {} => http.Response.error_json(503, "queue_failed", "the disk failed; restart the server"),
+    }
+}
+
+/// An empty body stands for `{}`.
+priv fn body<T: std.Json>(req: http.Request) -> T fails { BadRequest } {
+    let raw = req.body_bytes()
+    let parsed: Result<T, std.json.Bad> = if raw.len() == 0 { try std.json.decode<T>("{}") } else { try std.json.decode_bytes<T>(raw) }
+    match move parsed { .Ok(v) => move v, .Err(e) => fail BadRequest { why: "invalid JSON body: ${e.format()}" } }
+}
+
+priv fn ms_to_ns(ms: u64) -> u64 { if ms > std.u64.MAX / 1000000 { std.u64.MAX } else { ms * 1000000 } }
+
+priv fn act(q: Queue, route: u32, req: http.Request) -> http.Response
+    needs { Disk, Clock, Random } fails { BadRequest, durq.core.Reject, QueueFailed } {
+    let name = req.param(0) ?? ""
+    if route == ENQUEUE {
+        let b: NewJob = body(req)?
+        let payload = std.enc.base64_decode_vec(std.bytes.of_str(b.payload), .Standard) catch {
+            _ => fail BadRequest { why: "payload is not base64" },
+        }
+        let run_at: Option<i64> = match b.run_at_ms {
+            .Some(ms) => .Some(std.num.clamp(ms, -9000000000000, 9000000000000) * 1000000),
+            .None => .None,
+        }
+        return http.Response.json(201, JobId { id: q.enqueue(name, payload, EnqueueOpts { run_at, max_attempts: b.max_attempts })? })
+    }
+    if route == LEASE {
+        let b: LeaseReq = body(req)?
+        let got = q.lease(name, std.num.min(b.max, MAX_JOBS), ms_to_ns(b.lease_ms))?
+        return http.Response.json(200, LeasedJobs {
+            jobs: [LeasedJob { id: l.token.id, attempt: l.token.attempt, payload: std.enc.base64_str(l.payload, .Standard) } for l in got],
+        })
+    }
+    if route == STATS {
+        let s = q.stats(name)?
+        return http.Response.json(200, QueueStats { ready: s.ready, leased: s.leased, dead: s.dead, done: s.done })
+    }
+    if route == DEAD {
+        let got = q.dead(name, MAX_JOBS)?
+        return http.Response.json(200, LeasedJobs {
+            jobs: [LeasedJob { id: j.id, attempt: j.attempt, payload: std.enc.base64_str(j.payload, .Standard) } for j in got],
+        })
+    }
+    let id = std.num.parse_u64(name) catch { _ => fail BadRequest { why: "job ids are numbers" } }
+    if route == ACK {
+        let b: AckReq = body(req)?
+        q.ack(durq.core.Token { id, attempt: b.attempt })?
+    } else if route == NACK {
+        let b: NackReq = body(req)?
+        let retry: Option<u64> = match b.retry_ms { .Some(ms) => .Some(ms_to_ns(ms)), .None => .None }
+        q.nack(durq.core.Token { id, attempt: b.attempt }, retry)?
+    } else {
+        let b: ExtendReq = body(req)?
+        q.extend(durq.core.Token { id, attempt: b.attempt }, ms_to_ns(b.by_ms))?
+    }
+    http.Response.no_content()
+}
+
+/// Serves `dir` until SIGINT or SIGTERM, then finishes the requests in hand and closes the queue.
+pub fn serve(dir: str, port: u16, workers: u64, move cfg: Config) -> u8
+    needs { Disk, Clock, Random, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    fails { ServeError, IoError, durq.log.Corrupt, QueueFailed } {
+    let h = Handle { q: std.sync.Shared.new(Queue.open(dir, move cfg)?) }
+    let ended = run_server(h, port, workers)
+    let Handle { q } = move h
+    let closed: Option<QueueFailed> = .None
+    std.sync.Shared.release_with(move q) { move q =>
+        if (try q.close()) is .Err(e) { closed = .Some(e) }
+    }
+    if ended is .Some(why) { fail ServeError { why: why.clone() } }
+    if closed is .Some(e) { fail e }
+    0
+}
+
+/// Answers why the server could not start or stopped early.
+priv fn run_server(h: Handle, port: u16, workers: u64) -> Option<str>
+    needs { Disk, Clock, Random, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    try {
+        let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        let n = if workers == 0 { http.WorkerPool.max_workers() } else { workers }
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 1024 }, workers: n, max_response_bytes: MAX_ANSWER,
+        })?
+        defer pool.release()
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port, config: http.Config { max_body: MAX_BODY } })?
+        defer handle.release()
+        std.sys.Stdio.eprintln("durq: serving http://127.0.0.1:${srv.port()} with $n workers")
+        provide { http.SseHub.None, Handler(h) } {
+            scope {
+                let running = fork { pool.run() }
+                defer pool.close()
+                let ended: Option<str> = provide { http.WorkerLane.FromPool(pool), tls.Disabled, Routes, http.Ticker.None, http.PipeLane.None } {
+                    try { srv.run_on_signals(signals)?; .None } catch {
+                        std.sys.IoError { kind, .. } => .Some("$kind"),
+                        _ => .Some("two routes conflict"),
+                    }
+                }
+                pool.close()
+                running.join_ok()
+                ended
+            }
+        }
+    } catch {
+        std.sys.IoError { path, kind } => .Some("could not listen on 127.0.0.1:$port: $kind $path"),
+        http.WorkerLimitExceeded { requested, limit } => .Some("$requested workers is more than this machine's limit of $limit"),
+    }
+}
