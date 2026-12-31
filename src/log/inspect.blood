@@ -1,0 +1,75 @@
+/// Reads a queue directory without changing it and reports what it finds.
+namespace durq.log
+
+pub struct Report {
+    /// One line per file, then per record when asked.
+    pub lines: Vec<str>,
+    pub records: u64,
+    /// Damage recovery would refuse to open.
+    pub problems: Vec<str>,
+    /// An unfinished last write, which recovery trims.
+    pub torn_tail: Option<str>,
+}
+
+pub fn inspect(dir: str, list_records: bool) -> Report needs { durq.Disk } fails { durq.IoError } {
+    let out = Report { lines: [], records: 0, problems: [], torn_tail: .None }
+    let (segments, snapshots) = survey(durq.Disk.list(dir)?)
+    for lsn in snapshots {
+        let name = snapshot_name(lsn)
+        let bytes = durq.Disk.read_all("$dir/$name")?
+        match (try decode_snapshot(bytes, lsn)) {
+            .Ok(s) => out.lines.push("$name: ${s.jobs.len()} jobs, ${bytes.len()} bytes, ok"),
+            .Err(e) => {
+                out.lines.push("$name: BAD at byte ${e.at}")
+                out.problems.push("$name does not check out at byte ${e.at}")
+            },
+        }
+    }
+    let expect: u64 = 0
+    for i in 0..segments.len() {
+        let first = segments[i]
+        let name = segment_name(first)
+        let is_last = i + 1 == segments.len()
+        let bytes = durq.Disk.read_all("$dir/$name")?
+        if i > 0 && first != expect { out.problems.push("$name should start at record $expect") }
+        if !segment_head_ok(bytes, first) {
+            if is_last && bytes.len() <= SEGMENT_HEAD { out.torn_tail = .Some("$name was still being created") }
+            else { out.problems.push("$name has a bad header") }
+            out.lines.push("$name: no valid header")
+            continue
+        }
+        let row = out.lines.len()
+        out.lines.push("")
+        let at = SEGMENT_HEAD
+        let n: u64 = 0
+        let end = "ok"
+        while at < bytes.len() {
+            let .Ok(f) = (try frame_at(bytes, at)) else {
+                end = "stops at byte $at of ${bytes.len()}"
+                if is_last { out.torn_tail = .Some("$name $end") } else { out.problems.push("$name $end") }
+                break
+            }
+            match (try decode(bytes, f)) {
+                .Ok(r) => if list_records { out.lines.push("  ${first + n}  ${describe(r)}") },
+                .Err(_) => out.problems.push("$name has an undecodable record at byte $at"),
+            }
+            n += 1
+            at = f.end
+        }
+        out.lines[row] = "$name: $n records from $first, ${bytes.len()} bytes, $end"
+        out.records += n
+        expect = first + n
+    }
+    out
+}
+
+pub fn describe(r: durq.core.Record) -> str {
+    match r {
+        .Enqueue { id, queue, payload, run_at, max_attempts } =>
+            "enqueue job $id on $queue, ${payload.len()} bytes, run_at $run_at, max_attempts $max_attempts",
+        .Lease { id, attempt } => "lease   job $id attempt $attempt",
+        .Ack { id, attempt } => "ack     job $id attempt $attempt",
+        .Nack { id, attempt, run_at } => "nack    job $id attempt $attempt, run_at $run_at",
+        .Dead { id, attempt } => "dead    job $id attempt $attempt",
+    }
+}

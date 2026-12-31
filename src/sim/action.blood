@@ -1,0 +1,115 @@
+/// What a run does. Action `i` depends only on the seed and `i`, so dropping some actions leaves the
+/// rest unchanged, and a run is named by its seed plus the indices it keeps.
+namespace durq.sim
+
+pub enum Action {
+    Enqueue { queue: u64, size: u64, delay_s: u64, max_attempts: u32 },
+    Lease { worker: u64, queue: u64, max: u64, for_s: u64 },
+    Ack { worker: u64, pick: u64 },
+    Nack { worker: u64, pick: u64, delay_s: Option<u64> },
+    Extend { worker: u64, pick: u64, by_s: u64 },
+    Pass { s: u64 },
+    WallJump { s: i64 },
+    Commit,
+    Compact,
+    Crash { seed: u64 },
+    CrashTwice { seed: u64, after: u64 },
+    Restart,
+    Arm { fault: durq.Fault },
+    CutPower { after: u64, lands: bool, seed: u64 },
+    /// A compaction the power cuts short.
+    CutCompact { after: u64, lands: bool, seed: u64 },
+    Rot { seed: u64 },
+}
+
+impl std.Show for Action {
+    fn show(a: Action, mut out: str) {
+        let text = match a {
+            .Enqueue { queue, size, delay_s, max_attempts } => "enqueue on q$queue, $size bytes, due in $delay_s s, $max_attempts attempts",
+            .Lease { worker, queue, max, for_s } => "worker $worker leases up to $max from q$queue for $for_s s",
+            .Ack { worker, .. } => "worker $worker acks",
+            .Nack { worker, delay_s, .. } => match delay_s {
+                .Some(d) => "worker $worker nacks, retry in $d s",
+                .None => "worker $worker nacks",
+            },
+            .Extend { worker, by_s, .. } => "worker $worker extends by $by_s s",
+            .Pass { s } => "$s s pass",
+            .WallJump { s } => "the wall clock jumps $s s",
+            .Commit => "commit",
+            .Compact => "compact",
+            .Crash { .. } => "power loss",
+            .CrashTwice { after, .. } => "power loss, then again $after disk operations into recovery",
+            .Restart => "the process is killed and restarted",
+            .Arm { fault } => "the disk will fail: $fault",
+            .CutPower { after, .. } => "the power will go after $after disk operations",
+            .CutCompact { after, .. } => "compact, and the power goes after $after disk operations",
+            .Rot { .. } => "a byte rots in a finished segment",
+        }
+        out.push(text)
+    }
+}
+
+/// How rough a run is. Drawn from the seed, so some runs see constant faults and some almost none.
+pub struct Climate {
+    pub crash: u64,
+    pub fault: u64,
+    pub commit: u64,
+    pub segment_bytes: u64,
+    pub compact_min_bytes: u64,
+}
+
+pub fn Climate.of(seed: u64) -> Climate {
+    let r = Rng.of(seed, 1, 0)
+    // Weights out of 10,000 steps.
+    let rates: [u64; 4] = [2, 20, 80, 250]
+    Climate {
+        crash: rates[r.pick(4)],
+        fault: rates[r.pick(4)],
+        commit: [600u64, 2000, 5000][r.pick(3)],
+        segment_bytes: 300 + r.pick(4000),
+        compact_min_bytes: 500 + r.pick(12000),
+    }
+}
+
+pub fn action(seed: u64, c: Climate, i: u64) -> Action {
+    let r = Rng.of(seed, 2, i)
+    let roll = r.pick(10000)
+    if roll < c.crash {
+        return match r.pick(4) {
+            0 => .Restart,
+            1 => .CrashTwice { seed: r.next(), after: 1 + r.pick(8) },
+            _ => .Crash { seed: r.next() },
+        }
+    }
+    roll -= c.crash
+    if roll < c.fault {
+        return match r.pick(10) {
+            0 => .Arm { fault: .Append },
+            1 => .Arm { fault: .Sync },
+            2 => .Arm { fault: .SyncDropsData },
+            3 => .Arm { fault: .Rename },
+            4 => .Arm { fault: .SyncDir },
+            5 => .Rot { seed: r.next() },
+            6 | 7 => .CutCompact { after: 1 + r.pick(16), lands: r.pick(2) == 0, seed: r.next() },
+            _ => .CutPower { after: 1 + r.pick(20), lands: r.pick(2) == 0, seed: r.next() },
+        }
+    }
+    roll -= c.fault
+    if roll < c.commit { return .Commit }
+    let worker = r.pick(4)
+    let queue = r.pick(2)
+    let kind = r.pick(40)
+    match kind {
+        k if k < 8 => .Enqueue {
+            queue, size: if r.pick(20) == 0 { r.pick(2000) } else { r.pick(40) },
+            delay_s: if r.pick(3) == 0 { r.pick(6) } else { 0 }, max_attempts: (1 + r.pick(4)).to_u32(),
+        },
+        k if k < 17 => .Lease { worker, queue, max: 1 + r.pick(4), for_s: 1 + r.pick(8) },
+        k if k < 30 => .Ack { worker, pick: r.next() },
+        30 | 31 => .Nack { worker, pick: r.next(), delay_s: if r.pick(2) == 0 { .Some(r.pick(5)) } else { .None } },
+        32 => .Extend { worker, pick: r.next(), by_s: r.pick(6) },
+        k if k >= 33 && k < 38 => .Pass { s: if r.pick(30) == 0 { r.pick(900) } else { r.pick(3) } },
+        38 => .WallJump { s: r.pick(61).to_i64() - 30 },
+        _ => if r.pick(8) == 0 { .Compact } else { .Commit },
+    }
+}

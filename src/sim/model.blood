@@ -3,9 +3,10 @@
 namespace durq.sim
 
 @derive(Copy, Eq, Show)
-pub enum Fate { Ready, Leased, Done, Dead }
+pub enum Fate { Ready, Leased, Dead }
 
 pub struct Entry {
+    pub id: u64,
     pub queue: str,
     pub payload: Vec<u8>,
     pub run_at: i64,
@@ -15,10 +16,36 @@ pub struct Entry {
     pub deadline: u64,
 }
 
-/// Job `id` lives at index `id - 1` for ever, whatever becomes of it.
-pub struct Model { pub all: Vec<Entry> }
+pub struct Model {
+    /// Every job not yet completed, by ascending id.
+    pub all: Vec<Entry>,
+    /// Jobs ever created.
+    pub count: u64,
+    pub done: Map<str, u64>,
+    /// Changes still allowed. Each one matches a log record, so replaying with `fuel` set to the
+    /// number of records that survived a crash stops exactly where the log does.
+    pub fuel: u64,
+}
 
-pub fn Model.new() -> Model { Model { all: [] } }
+pub fn Model.new() -> Model { Model { all: [], count: 0, done: Map.new(), fuel: std.u64.MAX } }
+
+/// Where job `id` is, unless it is done or never existed.
+pub fn Model.find(m: Model, id: u64) -> Option<u64> {
+    let (lo, hi): (u64, u64) = (0, m.all.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.all[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < m.all.len() && m.all[lo].id == id { .Some(lo) } else { .None }
+}
+
+priv fn spend(mut m: Model) -> bool {
+    if m.fuel == 0 { return false }
+    m.fuel -= 1
+    true
+}
+
+pub fn Model.done_in(m: Model, queue: str) -> u64 { m.done.lookup(queue) ?? 0 }
 
 priv fn retry(mut e: Entry, run_at: i64) {
     if e.attempt < e.max_attempts { e.fate = .Ready; e.run_at = run_at } else { e.fate = .Dead }
@@ -27,18 +54,21 @@ priv fn retry(mut e: Entry, run_at: i64) {
 pub fn Model.expire(mut m: Model, now: durq.core.Now) {
     for i in 0..m.all.len() {
         if m.all[i].fate is .Leased && now.mono >= m.all[i].deadline {
-            let wait = durq.core.backoff_ns(m.all[i].attempt, durq.core.mix(now.random, i + 1))
+            if !spend(mut m) { return }
+            let wait = durq.core.backoff_ns(m.all[i].attempt, durq.core.mix(now.random, m.all[i].id))
             retry(mut m.all[i], durq.core.after(now.wall, wait))
         }
     }
 }
 
 pub fn Model.enqueue(mut m: Model, queue: str, payload: [u8], run_at: i64, max_attempts: u32) -> u64 {
+    if !spend(mut m) { return 0 }
+    m.count += 1
     m.all.push(Entry {
-        queue: queue.clone(), payload: payload.to_vec(), run_at, attempt: 0, max_attempts,
+        id: m.count, queue: queue.clone(), payload: payload.to_vec(), run_at, attempt: 0, max_attempts,
         fate: .Ready, deadline: 0,
     })
-    m.all.len()
+    m.count
 }
 
 /// Picks the best due job, `max` times over.
@@ -54,31 +84,34 @@ pub fn Model.lease(mut m: Model, queue: str, max: u64, lease_for: u64, now: durq
             }
         }
         let .Some(i) = best else { break }
+        if !spend(mut m) { break }
         m.all[i].fate = .Leased
         m.all[i].attempt += 1
         m.all[i].deadline = now.mono + lease_for
-        out.push(durq.core.Token { id: i + 1, attempt: m.all[i].attempt })
+        out.push(durq.core.Token { id: m.all[i].id, attempt: m.all[i].attempt })
     }
     out
 }
 
 /// The index `t` currently holds, if its lease is live.
 priv fn held(m: Model, t: durq.core.Token) -> Option<u64> {
-    if t.id == 0 || t.id > m.all.len() { return .None }
-    let i = t.id - 1
+    let i = m.find(t.id)?
     if m.all[i].fate is .Leased && m.all[i].attempt == t.attempt { .Some(i) } else { .None }
 }
 
 pub fn Model.ack(mut m: Model, t: durq.core.Token, now: durq.core.Now) -> bool {
     m.expire(now)
     let .Some(i) = held(m, t) else { return false }
-    m.all[i].fate = .Done
+    if !spend(mut m) { return false }
+    let e = m.all.remove(i) ?? return false
+    m.done.insert(e.queue.clone(), m.done_in(e.queue) + 1)
     true
 }
 
 pub fn Model.nack(mut m: Model, t: durq.core.Token, retry_in: Option<u64>, now: durq.core.Now) -> bool {
     m.expire(now)
     let .Some(i) = held(m, t) else { return false }
+    if !spend(mut m) { return false }
     let wait = match retry_in {
         .Some(d) => d,
         .None => durq.core.backoff_ns(t.attempt, durq.core.mix(now.random, t.id)),
@@ -104,29 +137,32 @@ pub fn Model.crash(mut m: Model) {
     }
 }
 
+/// How job `id` differs from the real state, if it does.
+pub fn Model.diff_job(m: Model, s: durq.core.State, id: u64) -> Option<str> {
+    match (m.find(id), s.jobs.get_view(id)) {
+        (.None, .None) => .None,
+        (.None, .Some(_)) => .Some("job $id exists, model says it is done"),
+        (.Some(i), .None) => .Some("job $id is missing, model says ${m.all[i].fate}"),
+        (.Some(i), .Some(j)) => {
+            let e = m.all[i]
+            let same = match j.phase {
+                .Ready => e.fate is .Ready && j.run_at == e.run_at,
+                .Leased => e.fate is .Leased && j.deadline == e.deadline,
+                .Dead => e.fate is .Dead,
+            }
+            if same && j.attempt == e.attempt && j.max_attempts == e.max_attempts && j.queue == e.queue && j.payload == e.payload {
+                .None
+            } else {
+                .Some("job $id is ${j.phase} attempt ${j.attempt}, model says ${e.fate} attempt ${e.attempt}")
+            }
+        },
+    }
+}
+
 /// The first difference from the real state, or `.None` when they agree on every job.
 pub fn Model.diff(m: Model, s: durq.core.State) -> Option<str> {
-    if s.next_id != m.all.len() + 1 { return .Some("next_id ${s.next_id}, model has ${m.all.len()} jobs") }
-    let live: u64 = 0
-    for i in 0..m.all.len() {
-        let id = i + 1
-        let e = m.all[i]
-        match s.jobs.get_view(id) {
-            .None => if !(e.fate is .Done) { return .Some("job $id missing, model says ${e.fate}") },
-            .Some(j) => {
-                live += 1
-                let same = match j.phase {
-                    .Ready => e.fate is .Ready && j.run_at == e.run_at,
-                    .Leased => e.fate is .Leased && j.deadline == e.deadline,
-                    .Dead => e.fate is .Dead,
-                }
-                if !same || j.attempt != e.attempt || j.max_attempts != e.max_attempts
-                    || j.queue != e.queue || j.payload != e.payload {
-                    return .Some("job $id is ${j.phase} attempt ${j.attempt}, model says ${e.fate} attempt ${e.attempt}")
-                }
-            },
-        }
-    }
-    if live != s.jobs.len() { return .Some("the state holds jobs the model never saw") }
+    if s.next_id != m.count + 1 { return .Some("next id is ${s.next_id}, but the model has made ${m.count} jobs") }
+    for e in m.all { if m.diff_job(s, e.id) is .Some(why) { return .Some(why.clone()) } }
+    if m.all.len() != s.jobs.len() { return .Some("the state holds ${s.jobs.len()} jobs, the model ${m.all.len()}") }
     .None
 }

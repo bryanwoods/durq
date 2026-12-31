@@ -1,0 +1,25 @@
+/// SplitMix64: small, fast, and the same everywhere. Every random choice in a run comes from one of
+/// these, seeded from the run's seed.
+namespace durq.sim
+
+pub struct Rng { pub s: u64 }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s + 0x9E3779B97F4A7C15
+    let a = (r.s ^ (r.s >> 30)) * 0xBF58476D1CE4E5B9
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EB
+    b ^ (b >> 31)
+}
+
+/// An independent stream for item `i` of `stream`.
+@overflow(wrap)
+pub fn Rng.of(seed: u64, stream: u64, i: u64) -> Rng {
+    let r = Rng { s: seed ^ (stream * 0xD6E8FEB86659FD93) }
+    let _ = r.next()
+    r.s = r.s ^ (i * 0xA0761D6478BD642F)
+    let _ = r.next()
+    r
+}
+
+pub fn Rng.pick(mut r: Rng, n: u64) -> u64 { r.next() % n }

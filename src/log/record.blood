@@ -1,0 +1,138 @@
+/// Bytes on disk. One frame is `[len u32][crc32c u32][type u8][body]`, little-endian; `len` counts
+/// the type and body, and the CRC covers both.
+namespace durq.log
+
+pub const FRAME_HEAD: u64 = 8
+/// Longer than any valid record, so a garbage length is refused before it is trusted.
+pub const MAX_FRAME: u64 = 1050000
+
+pub const T_ENQUEUE: u8 = 1
+pub const T_LEASE: u8 = 2
+pub const T_ACK: u8 = 3
+pub const T_NACK: u8 = 4
+pub const T_DEAD: u8 = 5
+/// Snapshot-only frames.
+pub const T_SNAP_HEAD: u8 = 16
+pub const T_SNAP_DONE: u8 = 17
+pub const T_SNAP_JOB: u8 = 18
+
+/// The bytes don't form what they should.
+@derive(Copy, Eq, Show)
+pub struct Torn { pub at: u64 }
+
+/// Starts a frame and returns where it began; `seal` fills in its length and CRC.
+pub fn begin(mut out: Vec<u8>, kind: u8) -> u64 {
+    let at = out.len()
+    out.push_u64_le(0)
+    out.push(kind)
+    at
+}
+
+pub fn seal(mut out: Vec<u8>, at: u64) {
+    let end = out.len()
+    let crc = std.hash.crc32c(out.view_of()[at + FRAME_HEAD..end])
+    out.put_u32_le(at, (end - at - FRAME_HEAD).to_u32())
+    out.put_u32_le(at + 4, crc)
+}
+
+pub fn put_bytes(mut out: Vec<u8>, b: [u8]) {
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+pub fn encode(mut out: Vec<u8>, r: durq.core.Record) {
+    let at = match r {
+        .Enqueue { id, queue, payload, run_at, max_attempts } => {
+            let at = begin(mut out, T_ENQUEUE)
+            out.push_u64_le(id)
+            out.push_u64_le(run_at.to_u64())
+            out.push_u32_le(max_attempts)
+            put_bytes(mut out, std.bytes.of_str(queue))
+            put_bytes(mut out, payload)
+            at
+        },
+        .Lease { id, attempt } => short(mut out, T_LEASE, id, attempt),
+        .Ack { id, attempt } => short(mut out, T_ACK, id, attempt),
+        .Nack { id, attempt, run_at } => {
+            let at = short(mut out, T_NACK, id, attempt)
+            out.push_u64_le(run_at.to_u64())
+            at
+        },
+        .Dead { id, attempt } => short(mut out, T_DEAD, id, attempt),
+    }
+    seal(mut out, at)
+}
+
+priv fn short(mut out: Vec<u8>, kind: u8, id: u64, attempt: u32) -> u64 {
+    let at = begin(mut out, kind)
+    out.push_u64_le(id)
+    out.push_u32_le(attempt)
+    at
+}
+
+/// One checked frame: its type, where its body runs, and where the next frame starts.
+@derive(Copy)
+pub struct Frame { pub kind: u8, pub body: u64, pub end: u64 }
+
+/// Checks the frame at `at`. Anything short, oversized or failing its CRC is `Torn`.
+pub fn frame_at(b: [u8], at: u64) -> Frame fails { Torn } {
+    if b.len() - at < FRAME_HEAD + 1 { fail Torn { at } }
+    let len = std.bytes.load_u32_le(b, at).to_u64()
+    if len == 0 || len > MAX_FRAME || len > b.len() - at - FRAME_HEAD { fail Torn { at } }
+    let end = at + FRAME_HEAD + len
+    if std.hash.crc32c(b[at + FRAME_HEAD..end]) != std.bytes.load_u32_le(b, at + 4) { fail Torn { at } }
+    Frame { kind: b[at + FRAME_HEAD], body: at + FRAME_HEAD + 1, end }
+}
+
+/// Reads fields out of a frame's body without ever running past its end.
+pub struct Fields { priv at: u64, priv end: u64 }
+
+pub fn Fields.of(f: Frame) -> Fields { Fields { at: f.body, end: f.end } }
+
+pub fn Fields.u32(mut r: Fields, b: [u8]) -> u32 fails { Torn } {
+    if r.end - r.at < 4 { fail Torn { at: r.at } }
+    r.at += 4
+    std.bytes.load_u32_le(b, r.at - 4)
+}
+
+pub fn Fields.u64(mut r: Fields, b: [u8]) -> u64 fails { Torn } {
+    if r.end - r.at < 8 { fail Torn { at: r.at } }
+    r.at += 8
+    std.bytes.load_u64_le(b, r.at - 8)
+}
+
+pub fn Fields.bytes(mut r: Fields, b: [u8]) -> Vec<u8> fails { Torn } {
+    let n = r.u32(b)?.to_u64()
+    if r.end - r.at < n { fail Torn { at: r.at } }
+    r.at += n
+    b[r.at - n..r.at].to_vec()
+}
+
+pub fn Fields.text(mut r: Fields, b: [u8]) -> str fails { Torn } {
+    let at = r.at
+    let raw = r.bytes(b)?
+    std.text.from_utf8(raw) catch { _ => fail Torn { at } }
+}
+
+pub fn decode(b: [u8], f: Frame) -> durq.core.Record fails { Torn } {
+    let r = Fields.of(f)
+    let id = r.u64(b)?
+    let out = match f.kind {
+        T_ENQUEUE => {
+            let run_at = r.u64(b)?.to_i64()
+            let max_attempts = r.u32(b)?
+            let queue = r.text(b)?
+            durq.core.Record.Enqueue { id, queue, payload: r.bytes(b)?, run_at, max_attempts }
+        },
+        T_LEASE => durq.core.Record.Lease { id, attempt: r.u32(b)? },
+        T_ACK => durq.core.Record.Ack { id, attempt: r.u32(b)? },
+        T_NACK => {
+            let attempt = r.u32(b)?
+            durq.core.Record.Nack { id, attempt, run_at: r.u64(b)?.to_i64() }
+        },
+        T_DEAD => durq.core.Record.Dead { id, attempt: r.u32(b)? },
+        _ => fail Torn { at: f.body },
+    }
+    if r.at != r.end { fail Torn { at: r.at } }
+    out
+}

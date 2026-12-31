@@ -1,0 +1,13 @@
+namespace durq
+
+pub shareable service Clock {
+    /// Monotonic nanoseconds. Means nothing after a restart.
+    fn mono_now() -> u64;
+    /// Wall-clock nanoseconds since the epoch. May jump either way.
+    fn wall_now() -> i64;
+    fn sleep(ns: u64);
+}
+
+pub shareable service Random {
+    fn next_u64() -> u64;
+}

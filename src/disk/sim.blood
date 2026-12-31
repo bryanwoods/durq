@@ -1,0 +1,350 @@
+/// A disk that forgets. It is deliberately pessimistic: only what was synced is certain to survive.
+///
+/// - `append` reaches the live file; `sync` makes it durable.
+/// - Creates, renames and removals are pending until `sync_dir`, and at a crash each one survives or
+///   is lost independently of the others.
+/// - At a crash a file keeps its durable bytes plus some prefix of its pending writes, and the last
+///   surviving chunk may be garbage, as a torn sector is.
+/// - A failed `sync` may also drop the pending writes. The live file still shows them and later syncs
+///   succeed without writing them, which is what Linux did to PostgreSQL ("fsyncgate").
+namespace durq
+
+@derive(Copy, Eq, Show)
+pub enum Fault { Append, Sync, SyncDropsData, Rename, SyncDir }
+
+
+priv struct Write { priv at: u64, priv bytes: Vec<u8>, priv cut: bool }
+
+priv struct Inode { priv live: Vec<u8>, priv durable: Vec<u8>, priv pending: Vec<Write> }
+
+priv enum DirOp {
+    Create { path: str, ino: u64 },
+    Rename { from: str, to: str, ino: u64 },
+    Remove { path: str, ino: u64 },
+}
+
+/// A whole simulated disk. Copy it to rewind time.
+pub struct SimImage {
+    priv inodes: Vec<Inode>,
+    priv live: Map<str, u64>,
+    priv durable: Map<str, u64>,
+    priv dir_ops: Vec<DirOp>,
+    /// Inode behind each open file; `.None` once closed or cut off by a restart.
+    priv open: Vec<Option<u64>>,
+    priv locked: Option<u64>,
+    priv armed: Option<Fault>,
+    /// Mutating operations left before the power goes, and whether the last one lands first.
+    priv cut: Option<(u64, bool)>,
+    priv off: bool,
+    /// How often durable content has changed.
+    priv changes: u64,
+}
+
+/// The simulator's handle on the disk. Production code never sees it.
+pub shareable service DiskCtl {
+    /// Fails the next operation of that kind.
+    fn arm(f: Fault);
+    /// Cuts the power at the `n`th mutating operation from now.
+    fn cut_after(n: u64, lands: bool);
+    /// Withdraws any fault still waiting to happen. Answers whether there was one.
+    fn disarm() -> bool;
+    /// Whether the power is out.
+    fn is_off() -> bool;
+    /// Loses power, resolving everything unsynced from `seed`, then comes back with no faults armed.
+    fn crash(seed: u64);
+    /// Kills the process but not the machine: open files go, the page cache stays.
+    fn restart();
+    fn save() -> SimImage;
+    fn restore(move i: SimImage);
+    /// How often durable content has changed so far.
+    fn changes() -> u64;
+    /// Flips one byte of a file at rest, at offset `at`.
+    fn rot(path: str, at: u64);
+}
+
+priv fn image_new() -> std.sync.Shared<std.sync.Mutex<SimImage>> {
+    std.sync.Shared.new_mutex(SimImage {
+        inodes: [], live: Map.new(), durable: Map.new(), dir_ops: [], open: [], locked: .None,
+        armed: .None, cut: .None, off: false, changes: 0,
+    })
+}
+
+priv fn bad(op: str, path: str, why: str) -> IoError { IoError { op: op.clone(), path: path.clone(), why: why.clone() } }
+
+/// Runs before every mutating operation. Answers whether the operation should take effect before the
+/// power goes; fails if the power is already out.
+priv fn step(mut d: SimImage, op: str, path: str) -> bool fails { IoError } {
+    if d.off { fail bad(op, path, "power is off") }
+    match d.cut {
+        .Some(c) => {
+            if c.0 > 1 { d.cut = .Some((c.0 - 1, c.1)); return false }
+            d.off = true
+            d.cut = .None
+            if !c.1 { fail bad(op, path, "power went out") }
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Reports the power cut that landed just after an operation took effect.
+priv fn after(d: SimImage, cut: bool, op: str, path: str) fails { IoError } {
+    if cut { fail bad(op, path, "power went out") }
+    if d.off { fail bad(op, path, "power is off") }
+}
+
+priv fn fires(mut d: SimImage, f: Fault) -> bool {
+    if d.armed is .Some(a) && a == f { d.armed = .None; true } else { false }
+}
+
+priv fn inode(d: SimImage, f: FileId, op: str) -> u64 fails { IoError } {
+    if d.off { fail bad(op, "file ${f.raw}", "power is off") }
+    if f.raw >= d.open.len() { fail bad(op, "file ${f.raw}", "not open") }
+    d.open[f.raw] ?? fail bad(op, "file ${f.raw}", "not open")
+}
+
+/// Puts one write into `to`. A write past the end leaves a hole of zeros, which is how a dropped page
+/// followed by a good one looks.
+priv fn land(mut to: Vec<u8>, w: Write, len: u64) {
+    if w.cut { if w.at < to.len() { to.truncate(w.at) }; return }
+    while to.len() < w.at { to.push(0) }
+    if to.len() == w.at { to.push_bytes(w.bytes.view_of()[0..len]); return }
+    for i in 0..len {
+        let at = w.at + i
+        if at < to.len() { to[at] = w.bytes[i] } else { to.push(w.bytes[i]) }
+    }
+}
+
+priv fn apply_dir(mut names: Map<str, u64>, op: DirOp) {
+    match op {
+        .Create { path, ino } => names.insert(path.clone(), ino),
+        .Rename { from, to, ino } => {
+            if names.lookup(from) is .Some(i) && i == ino { let _ = names.remove(from) }
+            names.insert(to.clone(), ino)
+        },
+        .Remove { path, ino } => if names.lookup(path) is .Some(i) && i == ino { let _ = names.remove(path) },
+    }
+}
+
+priv fn lose_power(mut d: SimImage, seed: u64) {
+    let r = durq.sim.Rng.of(seed, 7, 0)
+    let style = r.pick(4)
+    for i in 0..d.inodes.len() {
+        let pending = std.mem.take(mut d.inodes[i].pending)
+        // Whole writes that survive, then part of the next one.
+        let whole = match style { 0 => 0, 1 => pending.len(), _ => r.pick(pending.len() + 1) }
+        for k in 0..whole { land(mut d.inodes[i].durable, pending[k], pending[k].bytes.len()) }
+        if style > 1 && whole < pending.len() && !pending[whole].cut {
+            let n = r.pick(pending[whole].bytes.len() + 1)
+            if n > 0 {
+                land(mut d.inodes[i].durable, pending[whole], n)
+                if r.pick(2) == 0 {
+                    // A torn sector: the tail of what landed is garbage.
+                    let bad = 1 + r.pick(std.num.min(n, 512))
+                    let end = pending[whole].at + n
+                    for at in end - bad..end { d.inodes[i].durable[at] = r.pick(256).to_u8() }
+                }
+            }
+        }
+        d.inodes[i].live = d.inodes[i].durable.clone()
+    }
+    let ops = std.mem.take(mut d.dir_ops)
+    for op in ops {
+        let lands = match style { 0 => false, 1 => true, _ => r.pick(2) == 0 }
+        if lands { apply_dir(mut d.durable, op) }
+    }
+    d.live = d.durable.clone()
+    forget_files(mut d)
+    drop_process(mut d)
+}
+
+/// Frees the contents of files no name reaches. Only safe once nothing is pending or open.
+priv fn forget_files(mut d: SimImage) {
+    let named: Set<u64> = Set.new()
+    for i in d.durable.values_view() { let _ = named.insert(i) }
+    let kept: Vec<Inode> = []
+    let moved: Map<u64, u64> = Map.new()
+    let old = std.mem.take(mut d.inodes)
+    let at: u64 = 0
+    for f in move old {
+        if named.contains(at) { moved.insert(at, kept.len()); kept.push(move f) }
+        at += 1
+    }
+    d.inodes = move kept
+    d.durable.for_each_mut { _, mut i => i = moved.lookup(i) ?? 0 }
+    d.live = d.durable.clone()
+}
+
+priv fn drop_process(mut d: SimImage) {
+    for i in 0..d.open.len() { d.open[i] = .None }
+    d.locked = .None
+    d.armed = .None
+    d.cut = .None
+    d.off = false
+}
+
+pub layer SimDisk(): Disk, DiskCtl {
+    let disk: std.sync.Shared<std.sync.Mutex<SimImage>> = image_new()
+
+    fn open_append(path: str) -> FileId fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            if d.off { fail bad("open", path, "power is off") }
+            let ino = match d.live.lookup(path) {
+                .Some(i) => i,
+                .None => {
+                    let cut = step(mut d, "open", path)?
+                    let i = d.inodes.len()
+                    d.inodes.push(Inode { live: [], durable: [], pending: [] })
+                    d.live.insert(path.clone(), i)
+                    d.dir_ops.push(.Create { path: path.clone(), ino: i })
+                    after(d, cut, "open", path)?
+                    i
+                },
+            }
+            d.open.push(.Some(ino))
+            FileId { raw: d.open.len() - 1 }
+        }
+    }
+
+    fn append(f: FileId, bytes: [u8]) fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let i = inode(d, f, "append")?
+            let cut = step(mut d, "append", "file ${f.raw}")?
+            let failed = fires(mut d, .Append)
+            // A failed append leaves half of itself behind.
+            let n = if failed { bytes.len() / 2 } else { bytes.len() }
+            let at = d.inodes[i].live.len()
+            d.inodes[i].live.push_bytes(bytes[0..n])
+            d.inodes[i].pending.push(Write { at, bytes: bytes[0..n].to_vec(), cut: false })
+            if failed { fail bad("append", "file ${f.raw}", "injected: no space") }
+            after(d, cut, "append", "file ${f.raw}")?
+        }
+    }
+
+    fn sync(f: FileId) fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let i = inode(d, f, "sync")?
+            let cut = step(mut d, "sync", "file ${f.raw}")?
+            if fires(mut d, .Sync) { fail bad("sync", "file ${f.raw}", "injected: I/O error") }
+            if fires(mut d, .SyncDropsData) {
+                d.inodes[i].pending.clear()
+                fail bad("sync", "file ${f.raw}", "injected: I/O error, pages dropped")
+            }
+            let pending = std.mem.take(mut d.inodes[i].pending)
+            if pending.len() > 0 { d.changes += 1 }
+            for w in pending { land(mut d.inodes[i].durable, w, w.bytes.len()) }
+            after(d, cut, "sync", "file ${f.raw}")?
+        }
+    }
+
+    fn truncate(f: FileId, len: u64) fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let i = inode(d, f, "truncate")?
+            let cut = step(mut d, "truncate", "file ${f.raw}")?
+            if len < d.inodes[i].live.len() {
+                d.inodes[i].live.truncate(len)
+                d.inodes[i].pending.push(Write { at: len, bytes: [], cut: true })
+            }
+            after(d, cut, "truncate", "file ${f.raw}")?
+        }
+    }
+
+    fn close(f: FileId) {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            if f.raw < d.open.len() { d.open[f.raw] = .None }
+            if d.locked == .Some(f.raw) { d.locked = .None }
+        }
+    }
+
+    fn read_all(path: str) -> Vec<u8> fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            if d.off { fail bad("read", path, "power is off") }
+            let i = d.live.lookup(path) ?? fail bad("read", path, "not found")
+            d.inodes[i].live.clone()
+        }
+    }
+
+    fn list(dir: str) -> Vec<str> fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            if d.off { fail bad("list", dir, "power is off") }
+            let names: Vec<str> = []
+            for p in d.live.keys_view() { if p.starts_with("$dir/") { names.push(p[dir.len() + 1..p.len()].clone()) } }
+            names.sort()
+            names
+        }
+    }
+
+    fn make_dir(_dir: str) fails { IoError } {}
+
+    fn rename(from: str, to: str) fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let cut = step(mut d, "rename", from)?
+            if fires(mut d, .Rename) { fail bad("rename", from, "injected: I/O error") }
+            let ino = d.live.lookup(from) ?? fail bad("rename", from, "not found")
+            let op = DirOp.Rename { from: from.clone(), to: to.clone(), ino }
+            apply_dir(mut d.live, op)
+            d.dir_ops.push(move op)
+            after(d, cut, "rename", from)?
+        }
+    }
+
+    fn remove(path: str) fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let cut = step(mut d, "remove", path)?
+            let ino = d.live.lookup(path) ?? fail bad("remove", path, "not found")
+            let op = DirOp.Remove { path: path.clone(), ino }
+            apply_dir(mut d.live, op)
+            d.dir_ops.push(move op)
+            after(d, cut, "remove", path)?
+        }
+    }
+
+    fn sync_dir(dir: str) fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let cut = step(mut d, "sync_dir", dir)?
+            if fires(mut d, .SyncDir) { fail bad("sync_dir", dir, "injected: I/O error") }
+            let ops = std.mem.take(mut d.dir_ops)
+            if ops.len() > 0 { d.changes += 1 }
+            for op in ops { apply_dir(mut d.durable, op) }
+            after(d, cut, "sync_dir", dir)?
+        }
+    }
+
+    fn lock(path: str) -> FileId fails { IoError } {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            if d.off { fail bad("lock", path, "power is off") }
+            if d.locked is .Some(_) { fail bad("lock", path, "another process has this queue open") }
+            // The lock file's content never matters, so it takes no part in crashes.
+            d.open.push(.None)
+            d.locked = .Some(d.open.len() - 1)
+            FileId { raw: d.open.len() - 1 }
+        }
+    }
+
+    fn arm(f: Fault) { std.sync.Shared.with_mutex(disk) { mut d => d.armed = .Some(f) } }
+    fn cut_after(n: u64, lands: bool) { std.sync.Shared.with_mutex(disk) { mut d => d.cut = .Some((n, lands)) } }
+    fn disarm() -> bool {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let had = d.armed is .Some(_) || d.cut is .Some(_)
+            d.armed = .None
+            d.cut = .None
+            had
+        }
+    }
+    fn is_off() -> bool { std.sync.Shared.with_mutex(disk) { mut d => d.off } }
+    fn crash(seed: u64) { std.sync.Shared.with_mutex(disk) { mut d => lose_power(mut d, seed) } }
+    fn restart() { std.sync.Shared.with_mutex(disk) { mut d => drop_process(mut d) } }
+    fn save() -> SimImage { std.sync.Shared.with_mutex(disk) { mut d => d.clone() } }
+    fn restore(move i: SimImage) {
+        std.sync.Shared.with_mutex(disk) { mut d => d = i.clone() }
+    }
+    fn changes() -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.changes } }
+    fn rot(path: str, at: u64) {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            if d.live.lookup(path) is .Some(i) && at < d.inodes[i].durable.len() {
+                d.inodes[i].durable[at] = d.inodes[i].durable[at] ^ 0x40
+                d.inodes[i].live = d.inodes[i].durable.clone()
+            }
+        }
+    }
+}

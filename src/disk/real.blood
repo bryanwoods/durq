@@ -1,0 +1,99 @@
+namespace durq
+
+/// Open descriptors, indexed by `FileId`. A slot is never reused, so a stale id cannot reach
+/// another file.
+priv struct Handles { priv open: Vec<Option<std.os.Fd>> }
+
+priv fn handles_new() -> std.sync.Shared<std.sync.Mutex<Handles>> {
+    std.sync.Shared.new_mutex(Handles { open: Vec.new_linear<Option<std.os.Fd>>() })
+}
+
+priv fn handles_close(move h: std.sync.Shared<std.sync.Mutex<Handles>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move h) { move s =>
+        let Handles { open } = move s
+        Vec.drain_with(move open) { move slot => if move slot is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    }
+}
+
+priv fn io(op: str, path: str, e: std.sys.IoError) -> IoError {
+    IoError { op: op.clone(), path: path.clone(), why: "${e.kind}" }
+}
+
+/// Runs `body` on the descriptor behind `f`. Holds the table's lock meanwhile, which costs nothing:
+/// only the commit leader does file I/O.
+priv fn on_file(
+    h: std.sync.Shared<std.sync.Mutex<Handles>>, f: FileId, op: str,
+    body: |std.os.Fd| -> Result<(), std.sys.IoError>,
+) fails { IoError } {
+    let failed: Option<IoError> = .None
+    std.sync.Shared.with_mutex(h) { mut s =>
+        if f.raw < s.open.len() && s.open[f.raw] is .Some(fd) {
+            if body(fd) is .Err(e) { failed = .Some(io(op, "file ${f.raw}", e)) }
+        } else {
+            failed = .Some(IoError { op: op.clone(), path: "file ${f.raw}", why: "not open" })
+        }
+    }
+    if move failed is .Some(e) { fail e }
+}
+
+priv fn keep(h: std.sync.Shared<std.sync.Mutex<Handles>>, move fd: std.os.Fd) -> FileId {
+    std.sync.Shared.with_mutex(h) { mut s =>
+        s.open.push_linear(.Some(move fd))
+        FileId { raw: s.open.len() - 1 }
+    }
+}
+
+/// The host's file system. `sync` is a full flush: `fsync` on Linux, `F_FULLFSYNC` on macOS.
+pub layer RealDisk: Disk needs { std.sys.Fs } {
+    let files: std.sync.Shared<std.sync.Mutex<Handles>> = handles_new()
+    defer handles_close(move files)
+
+    fn open_append(path: str) -> FileId fails { IoError } {
+        let fd = std.sys.Fs.open(path, .Append) catch { e => fail io("open", path, e) }
+        keep(files, move fd)
+    }
+    fn append(f: FileId, bytes: [u8]) fails { IoError } {
+        on_file(files, f, "append") { fd => try std.sys.Fs.write_all(fd, bytes) }?
+    }
+    fn sync(f: FileId) fails { IoError } { on_file(files, f, "sync") { fd => try std.sys.Fs.sync(fd, .Stable) }? }
+    fn truncate(f: FileId, len: u64) fails { IoError } {
+        on_file(files, f, "truncate") { fd => try std.sys.Fs.truncate(fd, len) }?
+    }
+    fn close(f: FileId) {
+        let old: Option<std.os.Fd> = std.sync.Shared.with_mutex(files) { mut s =>
+            if f.raw < s.open.len() { std.mem.replace(mut s.open[f.raw], .None) } else { .None }
+        }
+        if move old is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    }
+    fn read_all(path: str) -> Vec<u8> fails { IoError } {
+        std.sys.Fs.read(path) catch { e => fail io("read", path, e) }
+    }
+    fn list(dir: str) -> Vec<str> fails { IoError } {
+        let found = std.sys.Fs.list(dir) catch { e => fail io("list", dir, e) }
+        let names = [d.name.clone() for d in found]
+        names.sort()
+        names
+    }
+    fn make_dir(dir: str) fails { IoError } {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail io("mkdir", dir, e) }
+    }
+    fn rename(from: str, to: str) fails { IoError } {
+        std.sys.Fs.rename(from, to) catch { e => fail io("rename", from, e) }
+    }
+    fn remove(path: str) fails { IoError } {
+        std.sys.Fs.remove(path) catch { e => fail io("remove", path, e) }
+    }
+    fn sync_dir(dir: str) fails { IoError } {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io("sync_dir", dir, e) }
+    }
+    fn lock(path: str) -> FileId fails { IoError } {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail io("lock", path, e) }
+        let taken: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if taken is .Err(e) {
+            let why = if e.kind is .WouldBlock { "another process has this queue open" } else { "${e.kind}" }
+            std.sys.Fs.close_quiet(move fd)
+            fail IoError { op: "lock", path: path.clone(), why: why.clone() }
+        }
+        keep(files, move fd)
+    }
+}

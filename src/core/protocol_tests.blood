@@ -167,7 +167,7 @@ impl verify.Sut<S, A> for Real {
                 let id = k.to_u64()
                 let was = r.m.state.jobs.get_view(id) is .Some(j) && j.phase is .Leased
                 if !was { fail verify.Refused {} }
-                let _ = r.m.state.jobs.modify(id) { mut j => j.deadline = 0 }
+                r.m.state.set_deadline(id, 0)
                 r.m.sweep(NOW, mut r.log) catch { _ => fail verify.Refused {} }
             },
             .Crash => {

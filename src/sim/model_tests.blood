@@ -32,7 +32,7 @@ test "the state machine agrees with the reference model" (seed: u64, mut t: std.
                 assert got.len() == want.len()
                 for i in 0..want.len() {
                     assert got[i].token == want[i]
-                    assert got[i].payload == model.all[want[i].id - 1].payload
+                    assert got[i].payload == model.all[model.find(want[i].id) ?? 0].payload
                     tokens.push(want[i])
                 }
             },

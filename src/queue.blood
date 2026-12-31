@@ -1,0 +1,309 @@
+/// The public API. Callers `submit` under a short lock, then wait for the batch holding their records
+/// to be fsynced. Whoever gets the I/O lock first writes for everyone waiting.
+namespace durq
+
+pub struct Config {
+    pub segment_bytes: u64 = 67108864,
+    /// A batch closes at this many records or after `batch_ns`, whichever comes first.
+    pub batch_records: u64 = 256,
+    pub batch_ns: u64 = 2000000,
+    /// Compact once the log exceeds `compact_ratio` times the live data, and at least this much.
+    pub compact_min_bytes: u64 = 4194304,
+    pub compact_ratio: u64 = 4,
+    pub canary: durq.core.Canary = .None,
+}
+
+pub struct EnqueueOpts {
+    /// Wall-clock nanoseconds since the epoch; `.None` is now.
+    pub run_at: Option<i64> = .None,
+    pub max_attempts: u32 = 5,
+    /// Reserved. Not implemented in v1, so setting it is refused rather than ignored.
+    pub dedupe_key: Option<str> = .None,
+}
+
+/// The queue hit an I/O error it cannot recover from. It refuses every call until reopened.
+@derive(Copy, Eq, Show)
+pub struct QueueFailed {}
+
+/// An answer that must not be given out until every record before `lsn` is durable.
+pub struct Pending<T> { pub value: T, pub lsn: u64 }
+
+priv struct Mem {
+    priv m: durq.core.Machine,
+    priv batch: Vec<u8>,
+    priv batch_records: u64,
+    /// The LSN the next record gets.
+    priv next_lsn: u64,
+    /// Every record before this is durable.
+    priv durable: u64,
+    priv failed: Option<str>,
+}
+
+pub linear struct Queue {
+    priv mem: std.sync.Mutex<Mem>,
+    priv io: std.sync.Mutex<durq.log.Writer>,
+    priv cfg: Config,
+}
+
+pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { IoError, durq.log.Corrupt } {
+    Disk.make_dir(dir)?
+    let lock = Disk.lock("$dir/LOCK")?
+    errdefer Disk.close(lock)
+    let r = durq.log.recover(dir, cfg.canary)?
+    let durq.log.Recovered { state, next_lsn, tail, tail_len, wal_bytes } = move r
+    Queue {
+        mem: std.sync.Mutex.new(Mem {
+            m: durq.core.Machine { state, canary: cfg.canary }, batch: [], batch_records: 0,
+            next_lsn, durable: next_lsn, failed: .None,
+        }),
+        io: std.sync.Mutex.new(durq.log.Writer {
+            dir: dir.clone(), lock, tail, tail_len, wal_bytes, segment_bytes: cfg.segment_bytes, canary: cfg.canary,
+        }),
+        cfg,
+    }
+}
+
+// ---- Submitting: decide in memory, stage the records, touch no disk ----
+
+priv fn read_clock(canary: durq.core.Canary) -> durq.core.Now needs { Clock, Random } {
+    let wall = Clock.wall_now()
+    let mono = if canary is .WallClockLeases { std.num.max(wall, 0).to_u64() } else { Clock.mono_now() }
+    durq.core.Now { mono, wall, random: Random.next_u64() }
+}
+
+priv fn check_open(s: Mem) fails { QueueFailed } { if s.failed is .Some(_) { fail QueueFailed {} } }
+
+/// The state machine refused its own record. That is a bug in durq, so stop rather than guess.
+priv fn broken(mut s: Mem) -> QueueFailed {
+    s.failed = .Some("the state machine refused its own record")
+    QueueFailed {}
+}
+
+/// Adds records to the open batch and returns the LSN after them. A refused request stages too: the
+/// expiry sweep before it may have produced records.
+priv fn stage(mut s: Mem, log: Vec<durq.core.Record>) -> u64 {
+    for r in log { durq.log.encode(mut s.batch, r) }
+    s.batch_records += log.len()
+    s.next_lsn += log.len()
+    s.next_lsn
+}
+
+pub fn Queue.submit_enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> Pending<u64>
+    needs { Clock } fails { durq.core.Reject, QueueFailed } {
+    if opts.dedupe_key is .Some(_) { fail durq.core.Reject.Unsupported }
+    let run_at = opts.run_at ?? Clock.wall_now()
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        let out: Result<u64, durq.core.Reject> = try { .Ok(s.m.enqueue(queue, payload, run_at, opts.max_attempts, mut log)?) } catch {
+            durq.core.BadRecord { .. } => fail broken(mut s),
+            e => .Err(e),
+        }
+        let lsn = stage(mut s, log)
+        match move out { .Ok(value) => Pending { value, lsn }, .Err(e) => fail e }
+    }
+}
+
+pub fn Queue.submit_lease(q: Queue, queue: str, max: u64, lease_ns: u64) -> Pending<Vec<durq.core.Lease>>
+    needs { Clock, Random } fails { QueueFailed } {
+    let now = read_clock(q.cfg.canary)
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        let value = s.m.lease(queue, max, lease_ns, now, mut log) catch { durq.core.BadRecord { .. } => fail broken(mut s) }
+        Pending { value, lsn: stage(mut s, log) }
+    }
+}
+
+pub fn Queue.submit_ack(q: Queue, t: durq.core.Token) -> Pending<()>
+    needs { Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let now = read_clock(q.cfg.canary)
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        let out: Result<(), durq.core.Reject> = try { .Ok(s.m.ack(t, now, mut log)?) } catch {
+            durq.core.BadRecord { .. } => fail broken(mut s),
+            e => .Err(e),
+        }
+        let lsn = stage(mut s, log)
+        match move out { .Ok(value) => Pending { value, lsn }, .Err(e) => fail e }
+    }
+}
+
+pub fn Queue.submit_nack(q: Queue, t: durq.core.Token, retry_ns: Option<u64>) -> Pending<()>
+    needs { Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let now = read_clock(q.cfg.canary)
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        let out: Result<(), durq.core.Reject> = try { .Ok(s.m.nack(t, retry_ns, now, mut log)?) } catch {
+            durq.core.BadRecord { .. } => fail broken(mut s),
+            e => .Err(e),
+        }
+        let lsn = stage(mut s, log)
+        match move out { .Ok(value) => Pending { value, lsn }, .Err(e) => fail e }
+    }
+}
+
+pub fn Queue.submit_extend(q: Queue, t: durq.core.Token, by_ns: u64) -> Pending<()>
+    needs { Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let now = read_clock(q.cfg.canary)
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        let out: Result<(), durq.core.Reject> = try { .Ok(s.m.extend(t, by_ns, now, mut log)?) } catch {
+            durq.core.BadRecord { .. } => fail broken(mut s),
+            e => .Err(e),
+        }
+        let lsn = stage(mut s, log)
+        match move out { .Ok(value) => Pending { value, lsn }, .Err(e) => fail e }
+    }
+}
+
+// ---- Committing ----
+
+priv struct Work { priv bytes: Vec<u8>, priv first: u64, priv next: u64, priv snapshot: Option<Vec<u8>> }
+
+/// Writes the staged batch and marks it durable, then compacts if the log has outgrown its data.
+/// `force` compacts regardless. The caller holds the I/O lock.
+priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk } fails { QueueFailed } {
+    let work: Option<Work> = q.mem.with { mut s =>
+        if s.failed is .Some(_) { .None } else {
+            let limit = std.num.max(q.cfg.compact_min_bytes, s.m.state.live_bytes * q.cfg.compact_ratio)
+            let due = force || w.wal_bytes + s.batch.len() > limit
+            // Taken under the same lock as the batch, so it covers exactly the records before `next`.
+            let snapshot: Option<Vec<u8>> = if due { .Some(durq.log.encode_snapshot(s.m.state, s.next_lsn)) } else { .None }
+            let first = s.next_lsn - s.batch_records
+            s.batch_records = 0
+            .Some(Work { bytes: std.mem.take(mut s.batch), first, next: s.next_lsn, snapshot: move snapshot })
+        }
+    }
+    let .Some(job) = move work else { fail QueueFailed {} }
+    try {
+        if job.bytes.len() > 0 { w.write(job.bytes, job.first)? }
+        q.mem.with { mut s => s.durable = job.next }
+        if job.snapshot is .Some(snap) && w.tail_len > durq.log.SEGMENT_HEAD { w.compact(snap, job.next)? }
+    } catch {
+        e => {
+            q.mem.with { mut s => s.failed = .Some("$e") }
+            fail QueueFailed {}
+        },
+    }
+}
+
+/// One leader step: writes and syncs everything staged so far.
+pub fn Queue.commit(q: Queue) needs { Disk } fails { QueueFailed } {
+    q.io.with { mut w => commit_held(q, mut w, false)? }
+}
+
+/// Commits, then snapshots and drops old segments whatever their size.
+pub fn Queue.compact(q: Queue) needs { Disk } fails { QueueFailed } {
+    q.io.with { mut w => commit_held(q, mut w, true)? }
+}
+
+/// Whether everything before `lsn` is durable.
+pub fn Queue.is_durable(q: Queue, lsn: u64) -> bool fails { QueueFailed } {
+    let (ok, failed) = q.mem.with { s => (s.durable >= lsn, s.failed is .Some(_)) }
+    if ok { return true }
+    if failed { fail QueueFailed {} }
+    false
+}
+
+/// Why the queue failed, if it has.
+pub fn Queue.failure(q: Queue) -> Option<str> { q.mem.with { s => s.failed.clone() } }
+
+/// Blocks until every record before `lsn` is durable, leading a commit if nobody else is.
+pub fn Queue.wait(q: Queue, lsn: u64) needs { Disk, Clock } fails { QueueFailed } {
+    while !q.is_durable(lsn)? {
+        q.io.with { mut w =>
+            // The previous leader may have written our records while we waited for the lock.
+            if !q.is_durable(lsn)? {
+                gather(q)
+                commit_held(q, mut w, false)?
+            }
+        }
+    }
+}
+
+/// Leaves the batch open for `batch_ns`, or until it is full.
+priv fn gather(q: Queue) needs { Clock } {
+    if q.cfg.batch_ns == 0 { return }
+    let slice = std.num.max(q.cfg.batch_ns / 8, 1)
+    let until = Clock.mono_now() + q.cfg.batch_ns
+    while q.mem.with({ s => s.batch_records }) < q.cfg.batch_records && Clock.mono_now() < until { Clock.sleep(slice) }
+}
+
+// ---- Blocking calls ----
+
+pub fn Queue.enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> u64
+    needs { Disk, Clock } fails { durq.core.Reject, QueueFailed } {
+    let p = q.submit_enqueue(queue, payload, opts)?
+    q.wait(p.lsn)?
+    move p.value
+}
+
+pub fn Queue.lease(q: Queue, queue: str, max: u64, lease_ns: u64) -> Vec<durq.core.Lease>
+    needs { Disk, Clock, Random } fails { QueueFailed } {
+    let p = q.submit_lease(queue, max, lease_ns)?
+    q.wait(p.lsn)?
+    move p.value
+}
+
+pub fn Queue.ack(q: Queue, t: durq.core.Token)
+    needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let p = q.submit_ack(t)?
+    q.wait(p.lsn)?
+    move p.value
+}
+
+pub fn Queue.nack(q: Queue, t: durq.core.Token, retry_ns: Option<u64>)
+    needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let p = q.submit_nack(t, retry_ns)?
+    q.wait(p.lsn)?
+    move p.value
+}
+
+pub fn Queue.extend(q: Queue, t: durq.core.Token, by_ns: u64)
+    needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let p = q.submit_extend(t, by_ns)?
+    q.wait(p.lsn)?
+    move p.value
+}
+
+/// Counts as of now, including changes not yet durable.
+pub fn Queue.stats(q: Queue, queue: str) -> durq.core.Stats fails { QueueFailed } {
+    let (failed, out) = q.mem.with { s => (s.failed is .Some(_), s.m.stats(queue)) }
+    if failed { fail QueueFailed {} }
+    out
+}
+
+/// Up to `limit` dead jobs, lowest id first.
+pub fn Queue.dead(q: Queue, queue: str, limit: u64) -> Vec<durq.core.Job> fails { QueueFailed } {
+    let (failed, out) = q.mem.with { s => (s.failed is .Some(_), s.m.state.dead_in(queue, limit)) }
+    if failed { fail QueueFailed {} }
+    move out
+}
+
+/// Commits what is staged and releases the directory. The files are closed even when that fails.
+pub fn Queue.close(move q: Queue) needs { Disk } fails { QueueFailed } {
+    let last: Result<(), QueueFailed> = try q.commit()
+    q.abandon()
+    if last is .Err(e) { fail e }
+}
+
+/// Drops the queue without writing anything, as a crash would.
+pub fn Queue.abandon(move q: Queue) needs { Disk } {
+    let Queue { mem, io, .. } = move q
+    let _ = std.sync.Mutex.into_inner(move mem)
+    let w = std.sync.Mutex.into_inner(move io)
+    Disk.close(w.tail)
+    Disk.close(w.lock)
+}
+
+/// The state's canonical bytes, for comparing two recoveries.
+pub fn Queue.image(q: Queue) -> Vec<u8> { q.mem.with { s => durq.log.encode_snapshot(s.m.state, s.next_lsn) } }
+
+/// Runs a simulator check against the state and the next LSN.
+pub fn Queue.audit(q: Queue, check: |durq.core.State, u64| -> Option<str>) -> Option<str> {
+    q.mem.with { s => check(s.m.state, s.next_lsn) }
+}

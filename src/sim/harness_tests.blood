@@ -1,0 +1,27 @@
+namespace durq.sim.harness_tests
+
+test "seeds pass, and a seed always gives the same run" {
+    for seed in 0..12u64 {
+        let a = durq.sim.run(seed, durq.sim.first(1500), .None, false)
+        if a.violation is .Some(v) { std.test.fail_msg("seed $seed step ${v.step}: ${v.id} ${v.why}") }
+        assert durq.sim.run(seed, durq.sim.first(1500), .None, false).hash == a.hash
+    }
+}
+
+test "every canary is caught within 200 seeds" {
+    for c in durq.sim.CANARIES {
+        let caught = false
+        for seed in 0..200u64 {
+            if durq.sim.run(seed, durq.sim.first(1500), c, false).violation is .Some(_) { caught = true; break }
+        }
+        if !caught { std.test.fail_msg("missed ${durq.sim.canary_name(c)}") }
+    }
+}
+
+test "replay tokens round-trip" {
+    let t = durq.sim.token(7, .AckBeforeSync, [1, 2, 3, 9, 11, 12])
+    assert t == "sim1:7:ack-before-sync:1-3,9,11-12"
+    let .Some(r) = durq.sim.parse_token(t) else { std.test.fail_msg("did not parse"); return }
+    assert r.seed == 7 && r.canary is .AckBeforeSync && r.keep == [1u64, 2, 3, 9, 11, 12]
+    assert durq.sim.parse_token("sim1:7:nope:1") is .None
+}

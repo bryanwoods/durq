@@ -1,0 +1,500 @@
+/// Runs the production queue on a simulated disk and clock, one action at a time, beside the
+/// reference model. Single-threaded: callers waiting on a commit are entries in a list, and the
+/// commit is a step like any other.
+namespace durq.sim
+
+pub const DIR: str = "/q"
+priv const SECOND: u64 = 1000000000
+/// How often every job is compared, rather than only the ones an action touched.
+priv const FULL_CHECK: u64 = 64
+
+@derive(Eq)
+pub struct Violation { pub id: str, pub why: str, pub step: u64 }
+
+@derive(Copy, Show)
+pub struct Tally {
+    pub steps: u64, pub operations: u64, pub commits: u64, pub crashes: u64, pub failures: u64,
+    pub compactions: u64, pub rotted: u64, pub completed: u64,
+}
+
+pub struct Outcome { pub violation: Option<Violation>, pub hash: u64, pub tally: Tally, pub trace: Vec<str>, pub disk: Vec<str> }
+
+/// One request, with everything needed to repeat it on a model.
+priv enum Op {
+    Enqueue { queue: str, payload: Vec<u8>, run_at: i64, max_attempts: u32 },
+    Lease { queue: str, max: u64, lease_ns: u64 },
+    Ack { t: durq.core.Token },
+    Nack { t: durq.core.Token, retry_ns: Option<u64> },
+    Extend { t: durq.core.Token, by_ns: u64 },
+}
+
+@derive(Eq)
+priv enum Answer { Id { id: u64 }, Leased { tokens: Vec<durq.core.Token> }, Accepted, Stale }
+
+/// A caller that has not been answered, because its records are not durable yet.
+priv struct Waiting { priv lsn: u64, priv worker: u64, priv tokens: Vec<durq.core.Token>, priv acked: Option<u64> }
+
+/// Why the process stopped.
+priv enum Down { Finished, Crash { seed: u64 }, CrashTwice { seed: u64, after: u64 }, Rot { seed: u64 }, Restart }
+
+priv struct Run {
+    priv seed: u64,
+    priv climate: Climate,
+    priv canary: durq.core.Canary,
+    priv keep: Vec<u64>,
+    priv at: u64,
+    /// The current action's own index. Random draws key on this, not on `at`, so that dropping other
+    /// actions leaves this one's behaviour alone.
+    priv id: u64,
+    priv mono: u64,
+    priv wall: i64,
+    /// The model as of the last recovery, and what has been asked of it since.
+    priv base: Model,
+    priv base_lsn: u64,
+    priv ops: Vec<(Op, durq.core.Now)>,
+    priv head: Model,
+    /// Every record before `promised` has been acknowledged to somebody.
+    priv promised: u64,
+    priv issued: u64,
+    priv waiting: Vec<Waiting>,
+    priv held: Vec<Vec<durq.core.Token>>,
+    priv acks: Map<u64, u64>,
+    /// The disk's change count when the queue failed, and how many more actions to try on it.
+    priv failed: Option<(u64, u64)>,
+    priv cut_seed: u64,
+    priv violation: Option<Violation>,
+    priv hash: u64,
+    priv tally: Tally,
+    /// Compare the queue's internal state with the model, not only its answers.
+    priv look_inside: bool,
+    priv tracing: bool,
+    priv trace: Vec<str>,
+}
+
+priv fn violate(mut c: Run, id: str, why: str) {
+    if c.violation is .None {
+        c.violation = .Some(Violation { id: id.clone(), why: why.clone(), step: c.at })
+        note(mut c, "VIOLATION $id: $why")
+    }
+}
+
+/// Reports a difference from the model. A missing job is I1; anything else is just "model".
+priv fn differs(mut c: Run, why: str) {
+    if c.look_inside { violate(mut c, if why.contains("is missing") { "I1" } else { "model" }, why) }
+}
+
+priv fn note(mut c: Run, line: str) { if c.tracing { c.trace.push(line.clone()) } }
+
+priv fn stir(mut c: Run, x: u64) { c.hash = durq.core.mix(c.hash, x) }
+
+priv fn queue_name(n: u64) -> str { if n == 0 { "alpha" } else { "beta" } }
+
+priv fn config(c: Run) -> durq.Config {
+    durq.Config {
+        segment_bytes: c.climate.segment_bytes, compact_min_bytes: c.climate.compact_min_bytes,
+        batch_ns: 0, canary: c.canary,
+    }
+}
+
+// ---- Asking the model and the queue the same thing ----
+
+priv fn ask_model(mut m: Model, op: Op, now: durq.core.Now) -> Answer {
+    match op {
+        .Enqueue { queue, payload, run_at, max_attempts } => .Id(m.enqueue(queue, payload, run_at, max_attempts)),
+        .Lease { queue, max, lease_ns } => .Leased(m.lease(queue, max, lease_ns, now)),
+        .Ack { t } => if m.ack(t, now) { .Accepted } else { .Stale },
+        .Nack { t, retry_ns } => if m.nack(t, retry_ns, now) { .Accepted } else { .Stale },
+        .Extend { t, by_ns } => if m.extend(t, by_ns, now) { .Accepted } else { .Stale },
+    }
+}
+
+/// `.None` when the queue has failed.
+priv fn ask_queue(mut c: Run, q: durq.Queue, op: Op) -> Option<(Answer, u64)> needs { durq.Clock, durq.Random } {
+    let wrong: Option<str> = .None
+    let out: Option<(Answer, u64)> = try {
+        match op {
+            .Enqueue { queue, payload, run_at, max_attempts } => {
+                let p = q.submit_enqueue(queue, payload, durq.EnqueueOpts { run_at: .Some(run_at), max_attempts })?
+                .Some((Answer.Id(p.value), p.lsn))
+            },
+            .Lease { queue, max, lease_ns } => {
+                let p = q.submit_lease(queue, max, lease_ns)?
+                for l in p.value {
+                    let right = match c.head.find(l.token.id) { .Some(i) => l.payload == c.head.all[i].payload, .None => false }
+                    if !right { wrong = .Some("job ${l.token.id} came back finished or with the wrong payload") }
+                }
+                .Some((Answer.Leased([l.token for l in p.value]), p.lsn))
+            },
+            .Ack { t } => { let p = q.submit_ack(t)?; .Some((Answer.Accepted, p.lsn)) },
+            .Nack { t, retry_ns } => { let p = q.submit_nack(t, retry_ns)?; .Some((Answer.Accepted, p.lsn)) },
+            .Extend { t, by_ns } => { let p = q.submit_extend(t, by_ns)?; .Some((Answer.Accepted, p.lsn)) },
+        }
+    } catch {
+        durq.QueueFailed {} => .None,
+        durq.core.Reject.StaleLease => .Some((Answer.Stale, 0)),
+        durq.core.Reject.TooLarge | durq.core.Reject.BadAttempts | durq.core.Reject.Unsupported => {
+            wrong = .Some("a valid request was refused")
+            .None
+        },
+    }
+    if wrong is .Some(why) { violate(mut c, "I1", why) }
+    move out
+}
+
+/// Names the guarantee a wrong answer breaks. `c.head` has expired its leases but not acted yet.
+priv fn judge(mut c: Run, got: Answer, want: Answer) {
+    if got == want { return }
+    match got {
+        .Accepted => violate(mut c, "I2", "a stale token was accepted"),
+        .Stale => violate(mut c, "I1", "a current token was refused"),
+        .Id { id } => violate(mut c, "I1", "a new job got id $id"),
+        .Leased { tokens } => violate(mut c, "I5", "${tokens.len()} jobs were leased, or in the wrong order"),
+    }
+}
+
+priv fn check_leases(mut c: Run, tokens: Vec<durq.core.Token>) {
+    for t in tokens {
+        let .Some(i) = c.head.find(t.id) else { violate(mut c, "I1", "leased job ${t.id}, which is finished or never existed"); return }
+        let (fate, attempt, max) = (c.head.all[i].fate, c.head.all[i].attempt, c.head.all[i].max_attempts)
+        if t.attempt > max { violate(mut c, "I4", "job ${t.id} leased for attempt ${t.attempt} of $max") }
+        else if fate is .Leased { violate(mut c, "I3", "job ${t.id} leased while another lease on it is live") }
+        else if t.attempt != attempt + 1 { violate(mut c, "I4", "job ${t.id} went from attempt $attempt to ${t.attempt}") }
+    }
+}
+
+priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { durq.Clock, durq.Random, durq.TimeCtl } {
+    let r = Rng.of(c.seed, 3, c.id)
+    let now = durq.core.Now { mono: c.mono, wall: c.wall, random: r.next() }
+    durq.TimeCtl.set(now.mono, now.wall, now.random)
+    let .Some(answer) = ask_queue(mut c, q, op) else {
+        if c.failed is .None && c.violation is .None {
+            violate(mut c, "I8", "the queue failed on its own: ${q.failure() ?? "no reason given"}")
+        }
+        return
+    }
+    let (got, lsn) = move answer
+    if c.failed is .Some(_) { violate(mut c, "I8", "a failed queue answered a request"); return }
+    c.tally.operations += 1
+    if !(op is .Enqueue { .. }) { c.head.expire(now) }
+    if got is .Leased(tokens) { check_leases(mut c, tokens) }
+    let want = ask_model(mut c.head, op, now)
+    judge(mut c, got, want)
+    if c.violation is .Some(_) { return }
+
+    let touched: Vec<durq.core.Token> = []
+    let waiter = Waiting { lsn, worker, tokens: [], acked: .None }
+    match got {
+        .Id { id } => { stir(mut c, id); touched.push(durq.core.Token { id, attempt: 0 }) },
+        .Leased { tokens } => {
+            for t in tokens { stir(mut c, t.id * 64 + t.attempt.to_u64()); touched.push(t); waiter.tokens.push(t) }
+        },
+        .Accepted => {
+            stir(mut c, 1)
+            let t = match op { .Ack { t } => t, .Nack { t, .. } => t, .Extend { t, .. } => t, _ => durq.core.Token { id: 1, attempt: 0 } }
+            touched.push(t)
+            if op is .Ack { .. } { waiter.acked = .Some(t.id) }
+        },
+        .Stale => stir(mut c, 2),
+    }
+    if !(got is .Stale) { c.waiting.push(move waiter) }
+    c.ops.push((move op, now))
+    let full = c.id % FULL_CHECK == 0
+    let next: u64 = 0
+    let wrong = q.audit { s, lsn =>
+        next = lsn
+        let found: Option<str> = if full { c.head.diff(s) } else { .None }
+        for t in touched { if found is .None { found = c.head.diff_job(s, t.id) } }
+        found
+    }
+    c.issued = next
+    if wrong is .Some(why) { differs(mut c, why) }
+}
+
+/// Answers every caller whose records are durable.
+priv fn release(mut c: Run, q: durq.Queue) {
+    let still: Vec<Waiting> = []
+    for w in move std.mem.take(mut c.waiting) {
+        if !(q.is_durable(w.lsn) ?? false) { still.push(move w); continue }
+        if w.lsn > c.promised { c.promised = w.lsn }
+        for t in w.tokens {
+            // A worker remembers only so many leases. The oldest are long stale.
+            if c.held[w.worker].len() >= 16 { let _ = c.held[w.worker].remove(0) ?? durq.core.Token { id: 0, attempt: 0 } }
+            c.held[w.worker].push(t)
+        }
+        if w.acked is .Some(id) {
+            let n = (c.acks.lookup(id) ?? 0) + 1
+            c.acks.insert(id, n)
+            c.tally.completed += 1
+            if n > 1 { violate(mut c, "I2", "job $id was completed $n times") }
+        }
+    }
+    c.waiting = move still
+}
+
+priv fn commit(mut c: Run, q: durq.Queue, compact: bool) needs { durq.Disk, durq.DiskCtl } {
+    let done: Result<(), durq.QueueFailed> = if compact { try q.compact() } else { try q.commit() }
+    release(mut c, q)
+    match done {
+        .Ok(_) => {
+            if c.failed is .Some(_) { violate(mut c, "I8", "a failed queue committed") }
+            // With a real failure the power is out or the queue says so; silence here is a lie.
+            if durq.DiskCtl.is_off() { violate(mut c, "I1", "a commit succeeded with the power off") }
+            c.tally.commits += 1
+            if compact { c.tally.compactions += 1 }
+        },
+        .Err(_) => if c.failed is .None {
+            c.failed = .Some((durq.DiskCtl.changes(), 3))
+            c.tally.failures += 1
+            note(mut c, "    the queue failed: ${q.failure() ?? ""}")
+        },
+    }
+}
+
+// ---- One life of the process ----
+
+/// Which token a worker uses: usually its newest, sometimes one it has been sitting on.
+priv fn which(n: u64, pick: u64) -> u64 { if pick % 4 == 0 { (pick / 4) % n } else { n - 1 } }
+
+priv fn choose(c: Run, worker: u64, pick: u64) -> durq.core.Token {
+    let n = c.held[worker].len()
+    if n == 0 { durq.core.Token { id: 1, attempt: 1 } } else { c.held[worker][which(n, pick)] }
+}
+
+/// Usually forgets a token once used, but sometimes keeps it to try again later.
+priv fn forget(mut c: Run, worker: u64, pick: u64) {
+    let n = c.held[worker].len()
+    if n > 0 && (pick / 1024) % 8 != 0 { let _ = c.held[worker].remove(which(n, pick)) ?? durq.core.Token { id: 0, attempt: 0 } }
+}
+
+priv fn live(mut c: Run, q: durq.Queue) -> Down
+    needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random, durq.TimeCtl } {
+    while c.at < c.keep.len() && c.violation is .None {
+        // A failed queue gets a few more requests, all of which it must refuse, and then the process goes.
+        if c.failed is .Some(f) {
+            if durq.DiskCtl.changes() != f.0 { violate(mut c, "I8", "a failed queue changed the disk"); break }
+            if f.1 == 0 {
+                let r = Rng.of(c.seed, 4, c.id)
+                let seed = r.next()
+                return if durq.DiskCtl.is_off() || seed % 2 == 0 { .Crash { seed } } else { .Restart }
+            }
+            c.failed = .Some((f.0, f.1 - 1))
+        }
+        let i = c.keep[c.at]
+        let a = action(c.seed, c.climate, i)
+        note(mut c, "$i: $a")
+        c.at += 1
+        c.id = i
+        c.tally.steps += 1
+        match a {
+            .Enqueue { queue, size, delay_s, max_attempts } => {
+                let r = Rng.of(c.seed, 5, i)
+                let payload: Vec<u8> = []
+                for _ in 0..size { payload.push(r.next().to_u8()) }
+                let run_at = c.wall + (delay_s * SECOND).to_i64()
+                perform(mut c, q, .Enqueue { queue: queue_name(queue), payload, run_at, max_attempts }, 0)
+            },
+            .Lease { worker, queue, max, for_s } =>
+                perform(mut c, q, .Lease { queue: queue_name(queue), max, lease_ns: for_s * SECOND }, worker),
+            .Ack { worker, pick } => {
+                let t = choose(c, worker, pick)
+                perform(mut c, q, .Ack { t }, worker)
+                forget(mut c, worker, pick)
+            },
+            .Nack { worker, pick, delay_s } => {
+                let t = choose(c, worker, pick)
+                let retry_ns: Option<u64> = match delay_s { .Some(d) => .Some(d * SECOND), .None => .None }
+                perform(mut c, q, .Nack { t, retry_ns }, worker)
+                forget(mut c, worker, pick)
+            },
+            .Extend { worker, pick, by_s } => {
+                let t = choose(c, worker, pick)
+                perform(mut c, q, .Extend { t, by_ns: by_s * SECOND }, worker)
+            },
+            .Pass { s } => { c.mono += s * SECOND; c.wall += (s * SECOND).to_i64() },
+            .WallJump { s } => c.wall += s * 1000000000,
+            .Commit => commit(mut c, q, false),
+            .Compact => commit(mut c, q, true),
+            .Crash { seed } => return .Crash { seed },
+            .CrashTwice { seed, after } => return .CrashTwice { seed, after },
+            .Rot { seed } => return .Rot { seed },
+            .Restart => return if durq.DiskCtl.is_off() { .Crash { seed: i } } else { .Restart },
+            .Arm { fault } => if c.failed is .None { durq.DiskCtl.arm(fault) },
+            .CutCompact { after, lands, seed } => {
+                if c.failed is .None { durq.DiskCtl.cut_after(after, lands); c.cut_seed = seed }
+                commit(mut c, q, true)
+            },
+            .CutPower { after, lands, seed } => if c.failed is .None { durq.DiskCtl.cut_after(after, lands); c.cut_seed = seed },
+        }
+    }
+    if c.violation is .Some(_) { return .Finished }
+    if c.failed is .Some(_) || durq.DiskCtl.is_off() { return .Crash { seed: c.cut_seed } }
+    drain(mut c, q)
+}
+
+/// The faults are over: with idle workers, every job must now finish within a few rounds (G2).
+priv fn drain(mut c: Run, q: durq.Queue) -> Down
+    needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random, durq.TimeCtl } {
+    // Clears faults that were armed but never hit.
+    if durq.DiskCtl.disarm() { note(mut c, "faults cleared") }
+    let rounds: u64 = 0
+    while c.violation is .None {
+        commit(mut c, q, false)
+        let busy: u64 = 0
+        for n in 0..2u64 {
+            let s = q.stats(queue_name(n)) ?? durq.core.Stats { ready: 1, leased: 0, dead: 0, done: 0 }
+            busy += s.ready + s.leased
+        }
+        if busy == 0 { break }
+        rounds += 1
+        if rounds > 8 { violate(mut c, "I5", "$busy jobs still unfinished after $rounds rounds with idle workers"); break }
+        c.mono += 3600 * SECOND
+        c.wall += (3600 * SECOND).to_i64()
+        for w in 0..c.held.len() { c.held[w].clear() }
+        for n in 0..2u64 { c.id += 1; perform(mut c, q, .Lease { queue: queue_name(n), max: 1000000, lease_ns: 60 * SECOND }, n) }
+        commit(mut c, q, false)
+        for w in 0..2u64 {
+            for t in c.held[w].clone() { if c.violation is .None { c.id += 1; perform(mut c, q, .Ack { t }, w) } }
+        }
+    }
+    if c.violation is .None {
+        if q.audit({ s, _ => c.head.diff(s) }) is .Some(why) { differs(mut c, why) }
+        for n in 0..2u64 {
+            let done = match (try q.stats(queue_name(n))) { .Ok(s) => s.done, .Err(_) => std.u64.MAX }
+            let want = c.head.done_in(queue_name(n))
+            if done != want { violate(mut c, "I1", "${queue_name(n)} reports $done done, the model says $want") }
+        }
+    }
+    .Finished
+}
+
+// ---- Between lives ----
+
+/// Opens the queue, or records why it should have opened.
+priv fn reopen(mut c: Run) -> Option<durq.Queue> needs { durq.Disk } {
+    try { .Some(durq.Queue.open(DIR, config(c))?) } catch {
+        durq.IoError { op, path, why } => { violate(mut c, "I1", "cannot reopen: $op $path: $why"); .None },
+        durq.log.Corrupt { file, why } => { violate(mut c, "I1", "cannot reopen: $file: $why"); .None },
+    }
+}
+
+/// Damages a finished segment that recovery needs. The log must refuse to open.
+priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
+    let names: Vec<str> = durq.Disk.list(DIR) ?? []
+    let (segments, snapshots) = durq.log.survey(names)
+    if segments.len() < 2 { return }
+    let victim = segments[segments.len() - 2]
+    if snapshots.len() > 0 && victim < snapshots[snapshots.len() - 1] { return }
+    let path = "$DIR/${durq.log.segment_name(victim)}"
+    let size = (durq.Disk.read_all(path) ?? []).len()
+    if size <= durq.log.SEGMENT_HEAD { return }
+    let at = durq.log.SEGMENT_HEAD + seed % (size - durq.log.SEGMENT_HEAD)
+    durq.DiskCtl.rot(path, at)
+    c.tally.rotted += 1
+    note(mut c, "    byte $at of ${durq.log.segment_name(victim)} rots")
+    let refused = try { durq.Queue.open(DIR, config(c))?.abandon(); false } catch {
+        durq.log.Corrupt { .. } => true,
+        durq.IoError { .. } => false,
+    }
+    if !refused { violate(mut c, "I7", "opened a log with a rotten record in a finished segment") }
+}
+
+priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, durq.DiskCtl } {
+    match how {
+        .Restart => durq.DiskCtl.restart(),
+        .Crash { seed } | .CrashTwice { seed, .. } | .Rot { seed } => { durq.DiskCtl.crash(seed); c.tally.crashes += 1 },
+        .Finished => return .None,
+    }
+    if how is .Rot { seed } {
+        let before = durq.DiskCtl.save()
+        try_rot(mut c, seed)
+        durq.DiskCtl.restore(move before)
+        durq.DiskCtl.restart()
+        if c.violation is .Some(_) { return .None }
+    }
+    if how is .CrashTwice { seed, after } {
+        durq.DiskCtl.cut_after(after, seed % 2 == 0)
+        try { durq.Queue.open(DIR, config(c))?.abandon() } catch {
+            durq.IoError { .. } => note(mut c, "    recovery was cut short"),
+            durq.log.Corrupt { file, why } => violate(mut c, "I1", "cannot reopen: $file: $why"),
+        }
+        if c.violation is .Some(_) { return .None }
+        durq.DiskCtl.crash(durq.core.mix(seed, 1))
+    }
+    let q = reopen(mut c)?
+    check_recovered(mut c, q)
+    let first = q.image()
+    q.abandon()
+    if c.violation is .Some(_) { return .None }
+
+    // Recovering what was already recovered must change nothing (I6), and leave a clean log (I7).
+    durq.DiskCtl.restart()
+    let q = reopen(mut c)?
+    if q.image() != first { violate(mut c, "I6", "a second recovery gave a different state") }
+    let report: Option<durq.log.Report> = try durq.log.inspect(DIR, false)
+    match report {
+        .Some(r) => if r.problems.len() > 0 { violate(mut c, "I7", r.problems[0]) },
+        .None => violate(mut c, "I7", "inspect could not read the log"),
+    }
+    if c.violation is .Some(_) { q.abandon(); return .None }
+    .Some(move q)
+}
+
+/// The recovered state must be the model's state after exactly the records that survived, and every
+/// acknowledged record must have survived.
+priv fn check_recovered(mut c: Run, q: durq.Queue) {
+    let lsn: u64 = 0
+    let _ = q.audit { _, next => lsn = next; .None }
+    stir(mut c, lsn)
+    note(mut c, "    recovered up to record $lsn (acknowledged ${c.promised}, issued ${c.issued})")
+    if lsn < c.promised { violate(mut c, "I1", "acknowledged records were lost: ${c.promised} promised, the log ends at $lsn"); return }
+    if lsn > c.issued { violate(mut c, "I1", "the log holds records nobody wrote: ends at $lsn, issued ${c.issued}"); return }
+    let m = c.base.clone()
+    m.fuel = lsn - c.base_lsn
+    for o in c.ops {
+        if m.fuel == 0 { break }
+        let _ = ask_model(mut m, o.0, o.1)
+    }
+    m.fuel = std.u64.MAX
+    m.crash()
+    if q.audit({ s, _ => m.diff(s) }) is .Some(why) { differs(mut c, "after recovery, $why") }
+    if c.violation is .Some(_) { return }
+    c.head = m.clone()
+    c.base = move m
+    c.base_lsn = lsn
+    c.ops.clear()
+    c.waiting.clear()
+    c.promised = lsn
+    c.issued = lsn
+    c.failed = .None
+}
+
+/// Runs the actions `keep` of `seed`. Same arguments, same outcome, bit for bit.
+pub fn run(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, tracing: bool) -> Outcome {
+    run_with(seed, keep, canary, true, tracing)
+}
+
+/// With `look_inside` off, only what callers and the disk can show counts as a violation.
+pub fn run_with(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, look_inside: bool, tracing: bool) -> Outcome {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let c = Run {
+            seed, climate: Climate.of(seed), canary, keep: keep.clone(), at: 0, id: 0,
+            mono: 1000 * SECOND, wall: 1700000000000000000, base: Model.new(), base_lsn: 1, ops: [], head: Model.new(),
+            promised: 1, issued: 1, waiting: [], held: [[], [], [], []], acks: Map.new(), failed: .None, cut_seed: 0,
+            violation: .None, hash: seed, look_inside, tracing, trace: [],
+            tally: Tally { steps: 0, operations: 0, commits: 0, crashes: 0, failures: 0, compactions: 0, rotted: 0, completed: 0 },
+        }
+        let next = reopen(mut c)
+        while move next is .Some(q) {
+            let how = live(mut c, q)
+            q.abandon()
+            next = recover(mut c, how)
+        }
+        let disk: Vec<str> = if tracing {
+            durq.DiskCtl.restart()
+            match (try durq.log.inspect(DIR, true)) { .Ok(r) => r.lines.clone(), .Err(e) => ["$e"] }
+        } else { [] }
+        Outcome { violation: c.violation.clone(), hash: c.hash, tally: c.tally, trace: c.trace.clone(), disk: move disk }
+    }
+}
+
+pub fn first(n: u64) -> Vec<u64> { [i for i in 0..n] }

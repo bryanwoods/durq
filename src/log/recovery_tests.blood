@@ -1,0 +1,97 @@
+namespace durq.log.recovery_tests
+
+priv fn small() -> durq.Config { durq.Config { segment_bytes: 200, compact_min_bytes: 1000000, batch_ns: 0 } }
+
+/// Eight jobs over several segments, each acknowledged.
+priv fn fill() needs { durq.Disk, durq.Clock } fails { durq.IoError, durq.log.Corrupt, durq.core.Reject, durq.QueueFailed } {
+    let q = durq.Queue.open("/q", small())?
+    defer q.abandon()
+    for i in 0..8u64 { let _ = q.enqueue("a", std.bytes.of_str("payload $i"), durq.EnqueueOpts {})? }
+}
+
+priv fn segments() -> Vec<u64> needs { durq.Disk } fails { durq.IoError } { durq.log.survey(durq.Disk.list("/q")?).0 }
+
+priv fn opens() -> Result<u64, durq.log.Corrupt> needs { durq.Disk } fails { durq.IoError, durq.QueueFailed } {
+    try {
+        let q = durq.Queue.open("/q", small())?
+        defer q.abandon()
+        .Ok(q.stats("a")?.ready)
+    } catch {
+        durq.log.Corrupt { file, why } => .Err(durq.log.Corrupt { file, why }),
+        _ => ?,
+    }
+}
+
+test "a clean log reopens with every job" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        durq.DiskCtl.crash(1)
+        assert opens()? == .Ok(8)
+    }
+}
+
+test "an unfinished last record is trimmed and the rest survives" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        durq.DiskCtl.restart()
+        let all = segments()?
+        let path = "/q/${durq.log.segment_name(all[all.len() - 1])}"
+        let f = durq.Disk.open_append(path)?
+        durq.Disk.append(f, [9u8, 0, 0, 0, 1, 2])?
+        durq.Disk.sync(f)?
+        durq.Disk.close(f)
+        assert opens()? == .Ok(8)
+        assert durq.log.inspect("/q", false)?.torn_tail is .None
+    }
+}
+
+test "damage in a finished segment refuses to open" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        durq.DiskCtl.restart()
+        let all = segments()?
+        assert all.len() > 2
+        durq.DiskCtl.rot("/q/${durq.log.segment_name(all[0])}", durq.log.SEGMENT_HEAD + 12)
+        assert opens()? is .Err(_)
+    }
+}
+
+/// BUGS.md #1. A crash while segment N+1 is being created leaves it without a header. Segment N was
+/// already finished, so damage in it is damage, not a torn tail.
+test "damage before a half-created segment refuses to open" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        durq.DiskCtl.restart()
+        let all = segments()?
+        let sealed = "/q/${durq.log.segment_name(all[all.len() - 1])}"
+        let f = durq.Disk.open_append("/q/${durq.log.segment_name(9)}")?
+        durq.Disk.append(f, [68u8, 85])?
+        durq.Disk.sync(f)?
+        durq.Disk.sync_dir("/q")?
+        durq.Disk.close(f)
+        let before = durq.DiskCtl.save()
+        assert opens()? == .Ok(8)
+        durq.DiskCtl.restore(move before)
+        durq.DiskCtl.restart()
+        durq.DiskCtl.rot(sealed, durq.log.SEGMENT_HEAD + 12)
+        assert opens()? is .Err(_)
+    }
+}
+
+test "after a failed fsync every call is refused and nothing more is written" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", small())?
+        defer q.abandon()
+        durq.DiskCtl.arm(.Sync)
+        let first: Result<u64, durq.QueueFailed> = try { .Ok(q.enqueue("a", [1u8], durq.EnqueueOpts {})?) } catch {
+            durq.QueueFailed {} => .Err(durq.QueueFailed {}),
+            _ => .Ok(0),
+        }
+        assert first is .Err(_)
+        let writes = durq.DiskCtl.changes()
+        assert (try q.stats("a")) is .Err(_)
+        assert (try q.commit()) is .Err(_)
+        assert (try q.compact()) is .Err(_)
+        assert durq.DiskCtl.changes() == writes
+    }
+}

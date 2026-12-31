@@ -1,0 +1,16 @@
+namespace durq
+
+pub layer RealClock: Clock needs { std.sys.Clock } {
+    fn mono_now() -> u64 { std.sys.Clock.now() }
+    fn wall_now() -> i64 { std.sys.Clock.wall().ns }
+    fn sleep(ns: u64) { std.sys.Clock.sleep(std.time.nanos(ns)) }
+}
+
+priv fn first_seed() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// Jitter only: seeded once from the monotonic clock, then a counter through a mixer.
+pub layer RealRandom: Random needs { std.sys.Clock } {
+    let seed: u64 = first_seed()
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn next_u64() -> u64 { durq.core.mix(seed, count.fetch_add(1, .Relaxed)) }
+}

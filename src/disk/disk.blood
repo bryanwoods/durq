@@ -1,0 +1,34 @@
+/// The only way durq reaches storage. Kept narrow on purpose: every operation here is one the
+/// simulated disk must model faithfully.
+namespace durq
+
+@derive(Copy, Eq, Show)
+pub struct FileId { pub raw: u64 }
+
+pub struct IoError { pub op: str, pub path: str, pub why: str }
+
+impl std.Show for IoError {
+    fn show(e: IoError, mut out: str) { out.push("${e.op} ${e.path}: ${e.why}") }
+}
+
+pub shareable service Disk {
+    /// Opens `path` for appending, creating it if missing. A new name is not durable until `sync_dir`.
+    fn open_append(path: str) -> FileId fails { IoError };
+    /// Adds `bytes` at the end. Not durable until `sync`; a failure may leave part of them behind.
+    fn append(f: FileId, bytes: [u8]) fails { IoError };
+    /// Makes the file's bytes durable. After a failure, nothing may be assumed about unsynced bytes.
+    fn sync(f: FileId) fails { IoError };
+    fn truncate(f: FileId, len: u64) fails { IoError };
+    fn close(f: FileId);
+    fn read_all(path: str) -> Vec<u8> fails { IoError };
+    /// The names in `dir`, sorted.
+    fn list(dir: str) -> Vec<str> fails { IoError };
+    fn make_dir(dir: str) fails { IoError };
+    /// Replaces `to`. Not durable until `sync_dir`.
+    fn rename(from: str, to: str) fails { IoError };
+    /// Not durable until `sync_dir`.
+    fn remove(path: str) fails { IoError };
+    fn sync_dir(dir: str) fails { IoError };
+    /// Takes an exclusive lock, held until `close`. Fails at once if another process holds it.
+    fn lock(path: str) -> FileId fails { IoError };
+}

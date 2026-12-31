@@ -38,54 +38,125 @@ pub enum Record {
 @derive(Copy, Eq, Show)
 pub struct BadRecord { pub id: u64 }
 
+/// Position in a queue's ready line: earliest `run_at`, then lowest id (G6).
+@derive(Copy, Eq, Ord)
+pub struct Due { pub run_at: i64, pub id: u64 }
+
+@derive(Copy, Eq, Ord)
+priv struct Expiry { priv at: u64, priv id: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Stats { pub ready: u64, pub leased: u64, pub dead: u64, pub done: u64 }
+
+/// Per-queue counts and the ready line. Rebuilt from `jobs`, except `done`, which a snapshot stores.
+pub struct Lane { pub stats: Stats, priv line: std.BTreeMap<Due, bool> }
+
 pub struct State {
     pub jobs: Map<u64, Job>,
     pub next_id: u64,
-    /// Completed jobs per queue. The jobs themselves are dropped on ack.
-    pub done: Map<str, u64>,
+    pub lanes: Map<str, Lane>,
+    /// About how many bytes a snapshot of the live jobs would take.
+    pub live_bytes: u64,
+    priv expiries: std.BTreeMap<Expiry, bool>,
 }
 
-pub fn State.new() -> State { State { jobs: Map.new(), next_id: 1, done: Map.new() } }
+pub fn State.new() -> State {
+    State { jobs: Map.new(), next_id: 1, lanes: Map.new(), live_bytes: 0, expiries: std.BTreeMap.new() }
+}
+
+priv fn job_bytes(j: Job) -> u64 { 64 + j.queue.len() + j.payload.len() }
+
+priv fn lane_at(mut s: State, queue: str) -> u64 {
+    match s.lanes.index_of_opt(queue) {
+        .Some(i) => i,
+        .None => s.lanes.put(queue.clone(), Lane {
+            stats: Stats { ready: 0, leased: 0, dead: 0, done: 0 }, line: std.BTreeMap.new(),
+        }),
+    }
+}
+
+/// Counts a job in under its phase and indexes it.
+priv fn enter(mut s: State, queue: str, phase: Phase, due: Due, deadline: u64) {
+    let i = lane_at(mut s, queue)
+    s.lanes.with_value_mut(i) { mut l => match phase {
+        .Ready => { l.stats.ready += 1; l.line.insert(due, true) },
+        .Leased => l.stats.leased += 1,
+        .Dead => l.stats.dead += 1,
+    } }
+    if phase is .Leased { s.expiries.insert(Expiry { at: deadline, id: due.id }, true) }
+}
+
+/// The exact reverse of `enter`.
+priv fn leave(mut s: State, queue: str, phase: Phase, due: Due, deadline: u64) {
+    let i = lane_at(mut s, queue)
+    s.lanes.with_value_mut(i) { mut l => match phase {
+        .Ready => { l.stats.ready -= 1; let _ = l.line.remove(due) },
+        .Leased => l.stats.leased -= 1,
+        .Dead => l.stats.dead -= 1,
+    } }
+    if phase is .Leased { let _ = s.expiries.remove(Expiry { at: deadline, id: due.id }) }
+}
+
+/// Moves job `id` to a new phase, keeping every index in step.
+priv fn shift(mut s: State, id: u64, phase: Phase, attempt: u32, run_at: i64, deadline: u64) {
+    let .Some(j) = s.jobs.get_view(id) else { return }
+    let queue = j.queue.clone()
+    let (was, due, old) = (j.phase, Due { run_at: j.run_at, id }, j.deadline)
+    leave(mut s, queue, was, due, old)
+    let _ = s.jobs.modify(id) { mut j => j.phase = phase; j.attempt = attempt; j.run_at = run_at; j.deadline = deadline }
+    enter(mut s, queue, phase, Due { run_at, id }, deadline)
+}
+
+/// Adds a job as it stands, for `Enqueue` and for loading a snapshot.
+pub fn State.adopt(mut s: State, move j: Job) fails { BadRecord } {
+    if s.jobs.contains(j.id) || j.max_attempts == 0 { fail BadRecord { id: j.id } }
+    s.live_bytes += job_bytes(j)
+    enter(mut s, j.queue, j.phase, Due { run_at: j.run_at, id: j.id }, j.deadline)
+    s.jobs.insert(j.id, move j)
+}
+
+/// Restores a queue's completed count from a snapshot.
+pub fn State.set_done(mut s: State, queue: str, done: u64) {
+    let i = lane_at(mut s, queue)
+    s.lanes.with_value_mut(i) { mut l => l.stats.done = done }
+}
 
 /// Applies one record. A `Lease` may follow a job still marked leased, because a crash ends every
 /// lease without writing a record.
 pub fn State.apply(mut s: State, r: Record) fails { BadRecord } {
     match r {
         .Enqueue { id, queue, payload, run_at, max_attempts } => {
-            if id < s.next_id || max_attempts == 0 { fail BadRecord { id } }
-            s.next_id = id + 1
-            s.jobs.insert(id, Job {
+            if id < s.next_id { fail BadRecord { id } }
+            s.adopt(Job {
                 id, queue: queue.clone(), payload: payload.clone(), run_at, attempt: 0,
                 max_attempts, phase: .Ready, deadline: 0,
-            })
+            })?
+            s.next_id = id + 1
         },
         .Lease { id, attempt } => {
-            let i = s.jobs.index_of(id) catch { NotFound {} => fail BadRecord { id } }
-            let ok = false
-            s.jobs.with_value_mut(i) { mut j =>
-                if !(j.phase is .Dead) && attempt == j.attempt + 1 && attempt <= j.max_attempts {
-                    j.attempt = attempt
-                    j.phase = .Leased
-                    j.deadline = 0
-                    ok = true
-                }
-            }
-            if !ok { fail BadRecord { id } }
+            let .Some(j) = s.jobs.get_view(id) else { fail BadRecord { id } }
+            let run_at = j.run_at
+            if j.phase is .Dead || attempt != j.attempt + 1 || attempt > j.max_attempts { fail BadRecord { id } }
+            shift(mut s, id, .Leased, attempt, run_at, 0)
         },
         .Ack { id, attempt } => {
             if !s.holds(Token { id, attempt }) { fail BadRecord { id } }
             if s.jobs.remove(id) is .Some(j) {
-                let n = s.done.get(j.queue) ?? 0
-                s.done.insert(j.queue.clone(), n + 1)
+                leave(mut s, j.queue, j.phase, Due { run_at: j.run_at, id }, j.deadline)
+                s.live_bytes -= job_bytes(j)
+                let i = lane_at(mut s, j.queue)
+                s.lanes.with_value_mut(i) { mut l => l.stats.done += 1 }
             }
         },
         .Nack { id, attempt, run_at } => {
             if !s.holds(Token { id, attempt }) { fail BadRecord { id } }
-            let _ = s.jobs.modify(id) { mut j => j.phase = .Ready; j.run_at = run_at; j.deadline = 0 }
+            shift(mut s, id, .Ready, attempt, run_at, 0)
         },
         .Dead { id, attempt } => {
-            if !s.holds(Token { id, attempt }) { fail BadRecord { id } }
-            let _ = s.jobs.modify(id) { mut j => j.phase = .Dead; j.deadline = 0 }
+            let .Some(j) = s.jobs.get_view(id) else { fail BadRecord { id } }
+            let run_at = j.run_at
+            if !(j.phase is .Leased) || j.attempt != attempt { fail BadRecord { id } }
+            shift(mut s, id, .Dead, attempt, run_at, 0)
         },
     }
 }
@@ -98,14 +169,55 @@ pub fn State.holds(s: State, t: Token) -> bool {
     }
 }
 
+/// Sets a live lease's expiry. Never logged.
+pub fn State.set_deadline(mut s: State, id: u64, at: u64) {
+    let .Some(j) = s.jobs.get_view(id) else { return }
+    if j.phase is .Leased {
+        let (attempt, run_at) = (j.attempt, j.run_at)
+        shift(mut s, id, .Leased, attempt, run_at, at)
+    }
+}
+
+/// The job at the head of `queue`'s ready line, due or not.
+pub fn State.head(s: State, queue: str) -> Option<Due> {
+    let .Some(l) = s.lanes.get_view(queue) else { return .None }
+    let .Some(e) = l.line.first_key_value_cloned() else { return .None }
+    .Some(e.0)
+}
+
+/// Up to `limit` dead jobs in `queue`, lowest id first.
+pub fn State.dead_in(s: State, queue: str, limit: u64) -> Vec<Job> {
+    let ids: Vec<u64> = []
+    for j in s.jobs.values_view() { if j.phase is .Dead && j.queue == queue { ids.push(j.id) } }
+    ids.sort()
+    let out: Vec<Job> = []
+    for id in ids {
+        if out.len() >= limit { break }
+        if s.jobs.get_cloned(id) is .Some(j) { out.push(move j) }
+    }
+    out
+}
+
+/// Every lease whose deadline is `mono` or earlier, by id.
+pub fn State.expired(s: State, mono: u64) -> Vec<Token> {
+    let out: Vec<Token> = []
+    if s.expiries.first_key_value_cloned() is .Some(e) {
+        if e.0.at > mono { return out }
+        s.expiries.for_each_range(.Unbounded, .Included(Expiry { at: mono, id: std.u64.MAX })) { k, _ =>
+            if s.jobs.get_view(k.id) is .Some(j) { out.push(Token { id: k.id, attempt: j.attempt }) }
+        }
+    }
+    out.sort_by { (a: Token, b: Token) -> Ordering => a.id.cmp(b.id) }
+    out
+}
+
 /// Ends every lease, as a restart must: monotonic time does not survive one. A job whose last
 /// permitted attempt was in flight goes to the dead letters, since leasing it again would break G5.
 /// Derived from the log alone, so it needs no record and running it twice changes nothing (G7).
 pub fn State.end_leases(mut s: State) {
-    s.jobs.for_each_mut { _, mut j =>
-        if j.phase is .Leased {
-            j.phase = if j.attempt >= j.max_attempts { .Dead } else { .Ready }
-            j.deadline = 0
-        }
+    for t in s.expired(std.u64.MAX) {
+        let .Some(j) = s.jobs.get_view(t.id) else { continue }
+        let (spent, run_at) = (j.attempt >= j.max_attempts, j.run_at)
+        shift(mut s, t.id, if spent { Phase.Dead } else { Phase.Ready }, t.attempt, run_at, 0)
     }
 }

@@ -1,0 +1,19 @@
+replay: durq sim --replay sim1:779:none:493,496,504-505,512,515
+broke:  I7, opened a log with a rotten record in a finished segment
+shrunk: 1000 steps to 6 in 242 runs
+
+steps
+  493: enqueue on q1, 1153 bytes, due in 0 s, 4 attempts
+  496: commit
+  504: the disk will fail: Fault.Append
+  505: worker 3 leases up to 2 from q1 for 1 s
+  512: commit
+      the queue failed: append file 2: injected: no space
+  515: a byte rots in a finished segment
+      byte 718 of wal-00000000000000000001.seg rots
+  VIOLATION I7: opened a log with a rotten record in a finished segment
+
+disk
+  wal-00000000000000000001.seg: 1 records from 1, 1210 bytes, ok
+    1  enqueue job 1 on beta, 1153 bytes, run_at 1700000000000000000, max_attempts 4
+  wal-00000000000000000002.seg: no valid header

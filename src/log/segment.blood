@@ -1,0 +1,36 @@
+/// File names and file headers. A segment's name and header both carry its first LSN; a record's own
+/// LSN is implied by its position.
+namespace durq.log
+
+pub const SEGMENT_HEAD: u64 = 16
+priv const FORMAT: u32 = 1
+
+pub fn segment_name(first: u64) -> str { "wal-${padded(first)}.seg" }
+pub fn snapshot_name(lsn: u64) -> str { "snap-${padded(lsn)}.snap" }
+
+/// Zero-padded, so names sort in LSN order.
+priv fn padded(n: u64) -> str {
+    let s = ""
+    std.text.push_u64_pad_start(mut s, n, 20, std.text.Char('0'))
+    s
+}
+
+/// The LSN in a file name with this prefix and suffix, if it is one of ours.
+pub fn lsn_in(name: str, prefix: str, suffix: str) -> Option<u64> {
+    if !name.starts_with(prefix) || !name.ends_with(suffix) || name.len() != prefix.len() + 20 + suffix.len() { return .None }
+    let digits = name[prefix.len()..prefix.len() + 20].clone()
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    n
+}
+
+pub fn segment_head(first: u64) -> Vec<u8> {
+    let out = std.bytes.of_str("DURQ")
+    out.push_u32_le(FORMAT)
+    out.push_u64_le(first)
+    out
+}
+
+/// Whether `b` starts with the header of the segment named `first`.
+pub fn segment_head_ok(b: [u8], first: u64) -> bool {
+    b.len() >= SEGMENT_HEAD && b[0..SEGMENT_HEAD] == segment_head(first).view_of()
+}

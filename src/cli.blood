@@ -1,0 +1,120 @@
+namespace durq
+
+/// A durable job queue whose guarantees are checked by deterministic simulation.
+@derive(cli.Command)
+priv enum Args {
+    /// Decode a queue directory and check every CRC. Changes nothing.
+    Inspect {
+        @cli.Command(help: "queue directory") dir: str,
+        @cli.Command(help: "list every record") records: bool,
+    },
+    /// Run the queue on a simulated disk and clock, looking for broken guarantees.
+    Sim(SimArgs),
+}
+
+@derive(cli.Command)
+priv struct SimArgs {
+    @cli.Command(value_name: "N", help: "run one seed and print every step") seed: Option<u64>,
+    @cli.Command(value_name: "N|START:N", help: "run many seeds (default 1000)") seeds: Option<str>,
+    @cli.Command(default: "10000", value_name: "N", help: "actions per seed") steps: u64,
+    @cli.Command(value_name: "TOKEN", help: "repeat one failure exactly") replay: Option<str>,
+    @cli.Command(default: "none", value_name: "NAME", help: "plant a known bug") canary: str,
+    @cli.Command(help: "plant every known bug in turn; each must be caught") canaries: bool,
+    @cli.Command(help: "run every seed twice and compare the runs") twice: bool,
+    @cli.Command(default: "0", value_name: "N", help: "threads (0 = one per core)") jobs: u64,
+    @cli.Command(default: "failures", value_name: "DIR", help: "where to write shrunk failures") out: str,
+}
+
+priv struct Usage { priv why: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, RealDisk } {
+        let args: Args = try { cli.try_parse_env_as<Args>("durq", "")? } catch { u => return cli.report(u) }
+        try {
+            match args {
+                .Inspect { dir, records } => inspect(dir, records)?,
+                .Sim(a) => simulate(a)?,
+            }
+        } catch {
+            Usage { why } => { std.sys.Stdio.eprintln("durq: $why"); 2 },
+            IoError { op, path, why } => { std.sys.Stdio.eprintln("durq: $op $path: $why"); 1 },
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("durq: $path: $kind"); 1 },
+        }
+    }
+}
+
+priv fn inspect(dir: str, records: bool) -> u8 needs { Disk, std.sys.Stdio } fails { IoError, std.sys.IoError } {
+    let r = durq.log.inspect(dir, records)?
+    for l in r.lines { say(l)? }
+    say("${r.records} records")?
+    if r.torn_tail is .Some(t) { say("unfinished last write, which opening the queue will trim: $t")? }
+    for p in r.problems { say("PROBLEM: $p")? }
+    if r.problems.len() > 0 { 1 } else { 0 }
+}
+
+priv fn range_of(text: str) -> (u64, u64) fails { Usage } {
+    let parts = text.split(":")
+    let lo: Option<u64> = if parts.len() == 2 { try std.num.parse_u64(parts[0]) } else { .Some(0) }
+    let n: Option<u64> = try std.num.parse_u64(parts[parts.len() - 1])
+    match (lo, n) {
+        (.Some(a), .Some(b)) if parts.len() <= 2 => (a, b),
+        _ => fail Usage { why: "--seeds takes N or START:N, got $text" },
+    }
+}
+
+priv fn simulate(a: SimArgs) -> u8
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Usage, std.sys.IoError } {
+    let canary = durq.sim.canary_named(a.canary) ?? fail Usage { why: "no canary called ${a.canary}" }
+    let jobs = if a.jobs == 0 { std.num.clamp(std.tasks.Tasks.width(), 1, 64) } else { std.num.min(a.jobs, 64) }
+    if a.replay is .Some(t) {
+        let r = durq.sim.parse_token(t) ?? fail Usage { why: "not a replay token: $t" }
+        std.sys.Stdio.write_out(durq.sim.write_up(r.seed, r.canary, r.keep, r.keep.len(), 0))?
+        return if durq.sim.run(r.seed, r.keep, r.canary, false).violation is .Some(_) { 1 } else { 0 }
+    }
+    if a.seed is .Some(seed) {
+        let r = durq.sim.run(seed, durq.sim.first(a.steps), canary, true)
+        for l in r.trace { say(l)? }
+        say("hash ${r.hash}, ${r.tally}")?
+        return if r.violation is .Some(_) { 1 } else { 0 }
+    }
+    let (start, count) = range_of(a.seeds ?? if a.canaries { "200" } else { "1000" })?
+    if a.canaries { return check_canaries(start, count, a.steps, jobs)? }
+    let began = std.sys.Clock.now()
+    let s = durq.sim.sweep(start, count, a.steps, canary, jobs, a.twice, true, true)
+    say("${s.seeds} seeds in ${(std.sys.Clock.now() - began) / 1000000} ms on $jobs threads: ${s.tally}")?
+    if s.failed.len() == 0 { say("no violations")?; return 0 }
+    for i in 0..std.num.min(s.failed.len(), 2) {
+        let seed = s.failed[i].0
+        let v = s.failed[i].1.clone()
+        say("seed $seed broke ${v.id} at step ${v.step}: ${v.why}")?
+        if v.id == "determinism" { continue }
+        let small = durq.sim.shrink(seed, durq.sim.first(a.steps), canary, v, 20000)
+        let text = durq.sim.write_up(seed, canary, small.keep, a.steps, small.runs)
+        std.sys.Fs.make_dir_all(a.out)?
+        let suffix = if canary is .None { "" } else { "-${durq.sim.canary_name(canary)}" }
+        std.sys.write_text("${a.out}/$seed$suffix.trace", text)?
+        say(text)?
+    }
+    1
+}
+
+/// Plants each known bug in turn. A simulator that misses one is not worth trusting.
+priv fn check_canaries(start: u64, count: u64, steps: u64, jobs: u64) -> u8
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let missed: u64 = 0
+    for c in durq.sim.CANARIES {
+        for inside in [true, false] {
+            let s = durq.sim.sweep(start, count, steps, c, jobs, false, false, inside)
+            let name = durq.sim.canary_name(c)
+            let how = if inside { "" } else { ", answers only" }
+            if s.failed.len() == 0 { missed += 1; say("MISSED  $name$how in $count seeds")?; continue }
+            let kinds: Vec<str> = []
+            for f in s.failed { if !kinds.contains(f.1.id) { kinds.push(f.1.id.clone()) } }
+            kinds.sort()
+            say("caught  $name$how: ${s.failed.len()} of $count seeds, soonest at step ${s.failed[0].1.step} of seed ${s.failed[0].0}, as ${std.text.join(kinds, " ")}")?
+        }
+    }
+    if missed > 0 { 1 } else { 0 }
+}

@@ -1,0 +1,85 @@
+/// Finds a small set of actions that still breaks the same guarantee, by delta debugging: drop ever
+/// smaller chunks for as long as the failure stays.
+namespace durq.sim
+
+pub struct Shrunk { pub keep: Vec<u64>, pub runs: u64 }
+
+priv fn fails_same(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, id: str) -> bool {
+    match run(seed, keep, canary, false).violation { .Some(v) => v.id == id, .None => false }
+}
+
+pub fn shrink(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, v: Violation, max_runs: u64) -> Shrunk {
+    // Nothing after the failing step matters.
+    let best: Vec<u64> = keep.view_of()[0..std.num.min(v.step, keep.len())].to_vec()
+    let runs: u64 = 1
+    if !fails_same(seed, best, canary, v.id) { best = keep.clone() }
+    let chunk = std.num.max(best.len() / 2, 1)
+    while runs < max_runs {
+        let dropped = false
+        let at: u64 = 0
+        while at < best.len() && runs < max_runs {
+            let end = std.num.min(at + chunk, best.len())
+            let candidate = best.view_of()[0..at].to_vec()
+            for i in best.view_of()[end..best.len()] { candidate.push(i) }
+            runs += 1
+            if fails_same(seed, candidate, canary, v.id) { best = move candidate; dropped = true } else { at = end }
+        }
+        if chunk == 1 && !dropped { break }
+        chunk = std.num.max(chunk / 2, 1)
+    }
+    Shrunk { keep: best, runs }
+}
+
+pub const CANARIES: [durq.core.Canary; 9] = [
+    .AckBeforeSync, .NoSegmentDirSync, .NoSnapshotDirSync, .RetryFailedSync, .AcceptStaleAck,
+    .NoLeaseRecords, .SkipMiddleCorruption, .WallClockLeases, .TrustPageCache,
+]
+
+pub fn canary_name(c: durq.core.Canary) -> str {
+    match c {
+        .None => "none", .AckBeforeSync => "ack-before-sync", .NoSegmentDirSync => "no-segment-dir-sync",
+        .NoSnapshotDirSync => "no-snapshot-dir-sync", .RetryFailedSync => "retry-failed-sync",
+        .AcceptStaleAck => "accept-stale-ack", .NoLeaseRecords => "no-lease-records",
+        .SkipMiddleCorruption => "skip-middle-corruption", .WallClockLeases => "wall-clock-leases",
+        .TrustPageCache => "trust-page-cache",
+    }
+}
+
+pub fn canary_named(name: str) -> Option<durq.core.Canary> {
+    if name == "none" { return .Some(.None) }
+    for c in CANARIES { if canary_name(c) == name { return .Some(c) } }
+    .None
+}
+
+/// A replay token: `sim1:<seed>:<canary>:<actions>`, where actions are indices and ranges.
+pub fn token(seed: u64, canary: durq.core.Canary, keep: Vec<u64>) -> str {
+    let out = "sim1:$seed:${canary_name(canary)}:"
+    let i: u64 = 0
+    while i < keep.len() {
+        let j = i
+        while j + 1 < keep.len() && keep[j + 1] == keep[j] + 1 { j += 1 }
+        if i > 0 { out.push(",") }
+        out.push(if j == i { "${keep[i]}" } else { "${keep[i]}-${keep[j]}" })
+        i = j + 1
+    }
+    out
+}
+
+pub struct Replay { pub seed: u64, pub canary: durq.core.Canary, pub keep: Vec<u64> }
+
+pub fn parse_token(t: str) -> Option<Replay> {
+    let parts = t.split(":")
+    if parts.len() != 4 || parts[0] != "sim1" { return .None }
+    let seed: Option<u64> = try std.num.parse_u64(parts[1])
+    let keep: Vec<u64> = []
+    for item in parts[3].split(",") {
+        if item.is_empty() { continue }
+        let ends = item.split("-")
+        let lo: Option<u64> = try std.num.parse_u64(ends[0])
+        let hi: Option<u64> = try std.num.parse_u64(ends[ends.len() - 1])
+        let (a, b) = (lo?, hi?)
+        if b < a || b - a > 10000000 { return .None }
+        for i in a..=b { keep.push(i) }
+    }
+    .Some(Replay { seed: seed?, canary: canary_named(parts[2])?, keep })
+}

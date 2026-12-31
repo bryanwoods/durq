@@ -1,0 +1,55 @@
+/// The write side of the log. One caller at a time, the commit leader, owns this.
+namespace durq.log
+
+pub struct Writer {
+    pub dir: str,
+    pub lock: durq.FileId,
+    pub tail: durq.FileId,
+    pub tail_len: u64,
+    pub wal_bytes: u64,
+    pub segment_bytes: u64,
+    pub canary: durq.core.Canary,
+}
+
+/// Appends a batch whose first record is `first`, and returns only once it is durable. Any failure is
+/// final: after a failed fsync the kernel may have dropped the pages, so it is never retried.
+pub fn Writer.write(mut w: Writer, batch: [u8], first: u64) needs { durq.Disk } fails { durq.IoError } {
+    if w.tail_len > SEGMENT_HEAD && w.tail_len + batch.len() > w.segment_bytes { w.roll(first)? }
+    durq.Disk.append(w.tail, batch)?
+    w.tail_len += batch.len()
+    w.wal_bytes += batch.len()
+    if w.canary is .AckBeforeSync { return }
+    if w.canary is .RetryFailedSync {
+        durq.Disk.sync(w.tail) catch { _ => durq.Disk.sync(w.tail)? }
+        return
+    }
+    durq.Disk.sync(w.tail)?
+}
+
+/// Starts segment `first`. Everything in the old one is already durable.
+priv fn Writer.roll(mut w: Writer, first: u64) needs { durq.Disk } fails { durq.IoError } {
+    let next = create_segment(w.dir, first, w.canary)?
+    durq.Disk.close(w.tail)
+    w.tail = next
+    w.tail_len = SEGMENT_HEAD
+    w.wal_bytes += SEGMENT_HEAD
+}
+
+/// Installs `snapshot`, which covers every record before `lsn`, then drops the files it replaces.
+/// Nothing is removed until the snapshot and its name are durable.
+pub fn Writer.compact(mut w: Writer, snapshot: [u8], lsn: u64) needs { durq.Disk } fails { durq.IoError } {
+    w.roll(lsn)?
+    let name = "${w.dir}/${snapshot_name(lsn)}"
+    let tmp = "$name.tmp"
+    let f = durq.Disk.open_append(tmp)?
+    defer durq.Disk.close(f)
+    durq.Disk.append(f, snapshot)?
+    durq.Disk.sync(f)?
+    durq.Disk.rename(tmp, name)?
+    if !(w.canary is .NoSnapshotDirSync) { durq.Disk.sync_dir(w.dir)? }
+    let (segments, snapshots) = survey(durq.Disk.list(w.dir)?)
+    for s in segments { if s < lsn { durq.Disk.remove("${w.dir}/${segment_name(s)}")? } }
+    for s in snapshots { if s < lsn { durq.Disk.remove("${w.dir}/${snapshot_name(s)}")? } }
+    durq.Disk.sync_dir(w.dir)?
+    w.wal_bytes = w.tail_len
+}

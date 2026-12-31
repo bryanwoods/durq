@@ -1,0 +1,166 @@
+/// Turns whatever a crash left in the directory back into a state and a log that can be appended to.
+/// It may itself be cut short at any step and run again (G7).
+namespace durq.log
+
+/// The log cannot be trusted: opening it would silently drop acknowledged work.
+@derive(Eq)
+pub struct Corrupt { pub file: str, pub why: str }
+
+impl std.Show for Corrupt {
+    fn show(e: Corrupt, mut out: str) { out.push("${e.file}: ${e.why}") }
+}
+
+pub struct Recovered {
+    pub state: durq.core.State,
+    /// The LSN the next record will get.
+    pub next_lsn: u64,
+    /// The open tail segment, already durable up to `tail_len`.
+    pub tail: durq.FileId,
+    pub tail_len: u64,
+    /// Bytes across all segments still needed.
+    pub wal_bytes: u64,
+}
+
+/// First LSNs of every segment and LSNs of every snapshot in `names`, ascending.
+pub fn survey(names: Vec<str>) -> (Vec<u64>, Vec<u64>) {
+    let segments: Vec<u64> = []
+    let snapshots: Vec<u64> = []
+    for n in names {
+        if lsn_in(n, "wal-", ".seg") is .Some(l) { segments.push(l) }
+        if lsn_in(n, "snap-", ".snap") is .Some(l) { snapshots.push(l) }
+    }
+    segments.sort()
+    snapshots.sort()
+    (segments, snapshots)
+}
+
+/// Creates segment `first` and makes both its header and its name durable, so that every record in
+/// it can be made durable by syncing the file alone.
+pub fn create_segment(dir: str, first: u64, canary: durq.core.Canary) -> durq.FileId needs { durq.Disk } fails { durq.IoError } {
+    let f = durq.Disk.open_append("$dir/${segment_name(first)}")?
+    errdefer durq.Disk.close(f)
+    durq.Disk.append(f, segment_head(first))?
+    durq.Disk.sync(f)?
+    if !(canary is .NoSegmentDirSync) { durq.Disk.sync_dir(dir)? }
+    f
+}
+
+pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Disk } fails { durq.IoError, Corrupt } {
+    let names = durq.Disk.list(dir)?
+    for n in names { if n.ends_with(".tmp") { durq.Disk.remove("$dir/$n")? } }
+    let (segments, snapshots) = survey(names)
+
+    // The newest snapshot that checks out. Falling back past a bad one is safe: if the segments it
+    // replaced are gone, the gap in LSNs below is an error.
+    let state = durq.core.State.new()
+    let base: u64 = 1
+    for i in 0..snapshots.len() {
+        let lsn = snapshots[snapshots.len() - 1 - i]
+        let bytes = durq.Disk.read_all("$dir/${snapshot_name(lsn)}")?
+        let got: Result<durq.core.State, Torn> = try decode_snapshot(bytes, lsn)
+        if move got is .Ok(s) { state = move s; base = lsn; break }
+    }
+
+    // A last segment with no complete header was being created when the crash hit. Its header is
+    // synced before any record goes in, so it holds nothing.
+    let last_bytes: Vec<u8> = []
+    let may_be_torn = true
+    if segments.len() > 0 {
+        let last = segments[segments.len() - 1]
+        let path = "$dir/${segment_name(last)}"
+        last_bytes = durq.Disk.read_all(path)?
+        if last_bytes.len() <= SEGMENT_HEAD && !segment_head_ok(last_bytes, last) {
+            durq.Disk.remove(path)?
+            let _ = segments.pop() ?? 0
+            // The segment before it was finished and synced first, so it gets no torn-tail allowance.
+            may_be_torn = false
+            last_bytes = []
+            if segments.len() > 0 {
+                let sealed = segments[segments.len() - 1]
+                last_bytes = durq.Disk.read_all("$dir/${segment_name(sealed)}")?
+            }
+        }
+    }
+
+    // Start from the last segment that begins at or before the snapshot.
+    let start: u64 = 0
+    for i in 0..segments.len() { if segments[i] <= base { start = i } }
+    if segments.len() == 0 && base != 1 {
+        fail Corrupt { file: snapshot_name(base), why: "the log segment that follows this snapshot is missing" }
+    }
+    let lsn: u64 = if segments.len() > 0 { segments[start] } else { 1 }
+    if lsn > base { fail Corrupt { file: segment_name(lsn), why: "records from $base are missing before it" } }
+
+    let wal_bytes: u64 = 0
+    let good: u64 = 0
+    for i in start..segments.len() {
+        let first = segments[i]
+        let name = segment_name(first)
+        let is_last = i + 1 == segments.len()
+        if first != lsn {
+            if canary is .SkipMiddleCorruption { lsn = first }
+            else { fail Corrupt { file: move name, why: "expected it to start at record $lsn" } }
+        }
+        let bytes = if is_last { std.mem.take(mut last_bytes) } else { durq.Disk.read_all("$dir/$name")? }
+        if !segment_head_ok(bytes, first) { fail Corrupt { file: move name, why: "bad header" } }
+        let at = SEGMENT_HEAD
+        while at < bytes.len() {
+            let next: Result<Frame, Torn> = try frame_at(bytes, at)
+            let .Ok(f) = next else {
+                if (is_last && may_be_torn) || canary is .SkipMiddleCorruption { break }
+                fail Corrupt { file: move name, why: "bad record at byte $at, before the end of the log" }
+            }
+            if lsn >= base {
+                let r = decode(bytes, f) catch { Torn { at } => fail Corrupt { file: move name, why: "undecodable record at byte $at" } }
+                state.apply(r) catch { durq.core.BadRecord { id } => fail Corrupt { file: move name, why: "record at byte $at does not follow from job $id's state" } }
+            }
+            lsn += 1
+            at = f.end
+        }
+        wal_bytes += at
+        if is_last {
+            good = at
+            last_bytes = move bytes
+        }
+    }
+    if lsn < base { fail Corrupt { file: snapshot_name(base), why: "the log ends at record $lsn, before this snapshot" } }
+    state.end_leases()
+
+    let tail = if segments.len() == 0 {
+        good = SEGMENT_HEAD
+        wal_bytes = SEGMENT_HEAD
+        create_segment(dir, lsn, canary)?
+    } else {
+        let path = "$dir/${segment_name(segments[segments.len() - 1])}"
+        if canary is .TrustPageCache {
+            let f = durq.Disk.open_append(path)?
+            durq.Disk.truncate(f, good)?
+            durq.Disk.sync(f)?
+            f
+        } else {
+            rewrite_tail(dir, path, last_bytes.view_of()[0..good])?
+        }
+    }
+    errdefer durq.Disk.close(tail)
+    // Files the snapshot made redundant, if a crash interrupted their removal.
+    let stale = false
+    for i in 0..start { durq.Disk.remove("$dir/${segment_name(segments[i])}")?; stale = true }
+    for s in snapshots { if s != base { durq.Disk.remove("$dir/${snapshot_name(s)}")?; stale = true } }
+    if stale { durq.Disk.sync_dir(dir)? }
+    Recovered { state, next_lsn: lsn, tail, tail_len: good, wal_bytes }
+}
+
+/// Writes the valid part of the last segment to a new file and swaps it in, rather than truncating in
+/// place. If an fsync failed and only the process restarted, the kernel can still serve pages it
+/// never wrote and now thinks are clean; another fsync of that file would succeed without writing
+/// them. New pages have no such history.
+priv fn rewrite_tail(dir: str, path: str, bytes: [u8]) -> durq.FileId needs { durq.Disk } fails { durq.IoError } {
+    let tmp = "$path.tmp"
+    let f = durq.Disk.open_append(tmp)?
+    errdefer durq.Disk.close(f)
+    durq.Disk.append(f, bytes)?
+    durq.Disk.sync(f)?
+    durq.Disk.rename(tmp, path)?
+    durq.Disk.sync_dir(dir)?
+    f
+}

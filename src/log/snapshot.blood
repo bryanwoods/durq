@@ -1,0 +1,83 @@
+/// A snapshot holds the whole state as of an LSN: every record before it is reflected, none after.
+/// It ends with a CRC over everything before it.
+namespace durq.log
+
+pub fn encode_snapshot(s: durq.core.State, lsn: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.live_bytes + 256)
+    let head = begin(mut out, T_SNAP_HEAD)
+    out.push_u64_le(lsn)
+    out.push_u64_le(s.next_id)
+    out.push_u64_le(s.jobs.len())
+    seal(mut out, head)
+    // Sorted, so equal states give equal bytes.
+    let lanes = s.lanes.keys()
+    lanes.sort()
+    for q in lanes {
+        let done = match s.lanes.get_view(q) { .Some(l) => l.stats.done, .None => 0 }
+        if done == 0 { continue }
+        let at = begin(mut out, T_SNAP_DONE)
+        out.push_u64_le(done)
+        put_bytes(mut out, std.bytes.of_str(q))
+        seal(mut out, at)
+    }
+    let ids = s.jobs.keys()
+    ids.sort()
+    for id in ids {
+        let .Some(j) = s.jobs.get_view(id) else { continue }
+        let at = begin(mut out, T_SNAP_JOB)
+        out.push_u64_le(id)
+        out.push_u64_le(j.run_at.to_u64())
+        out.push_u32_le(j.attempt)
+        out.push_u32_le(j.max_attempts)
+        out.push(match j.phase { .Ready => 0u8, .Leased => 1, .Dead => 2 })
+        put_bytes(mut out, std.bytes.of_str(j.queue))
+        put_bytes(mut out, j.payload)
+        seal(mut out, at)
+    }
+    let crc = std.hash.crc32c(out)
+    out.push_u32_le(crc)
+    out
+}
+
+/// Loads the snapshot named `lsn`. Every length, CRC and count must check out.
+pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
+    if b.len() < 4 { fail Torn { at: 0 } }
+    let end = b.len() - 4
+    if std.hash.crc32c(b[0..end]) != std.bytes.load_u32_le(b, end) { fail Torn { at: end } }
+    let body = b[0..end]
+    let head = frame_at(body, 0)?
+    let r = Fields.of(head)
+    if head.kind != T_SNAP_HEAD || r.u64(body)? != lsn { fail Torn { at: 0 } }
+    let s = durq.core.State.new()
+    let next_id = r.u64(body)?
+    let count = r.u64(body)?
+    let at = head.end
+    while at < end {
+        let f = frame_at(body, at)?
+        let r = Fields.of(f)
+        match f.kind {
+            T_SNAP_DONE => {
+                let done = r.u64(body)?
+                s.set_done(r.text(body)?, done)
+            },
+            T_SNAP_JOB => {
+                let id = r.u64(body)?
+                let run_at = r.u64(body)?.to_i64()
+                let attempt = r.u32(body)?
+                let max_attempts = r.u32(body)?
+                if r.end - r.at < 1 { fail Torn { at } }
+                r.at += 1
+                let phase: durq.core.Phase = match body[r.at - 1] { 0 => .Ready, 1 => .Leased, 2 => .Dead, _ => fail Torn { at } }
+                let queue = r.text(body)?
+                let payload = r.bytes(body)?
+                let job = durq.core.Job { id, queue, payload, run_at, attempt, max_attempts, phase, deadline: 0 }
+                s.adopt(move job) catch { _ => fail Torn { at } }
+            },
+            _ => fail Torn { at },
+        }
+        at = f.end
+    }
+    if s.jobs.len() != count { fail Torn { at: end } }
+    s.next_id = next_id
+    s
+}

@@ -1,0 +1,61 @@
+/// Many seeds at once, for `durq sim`.
+namespace durq.sim
+
+pub struct Sweep { pub seeds: u64, pub tally: Tally, pub failed: Vec<(u64, Violation)> }
+
+pub fn Tally.add(mut a: Tally, b: Tally) {
+    a.steps += b.steps; a.operations += b.operations; a.commits += b.commits; a.crashes += b.crashes
+    a.failures += b.failures; a.compactions += b.compactions; a.rotted += b.rotted; a.completed += b.completed
+}
+
+pub fn Tally.zero() -> Tally {
+    Tally { steps: 0, operations: 0, commits: 0, crashes: 0, failures: 0, compactions: 0, rotted: 0, completed: 0 }
+}
+
+/// Runs seeds `start..start + count` on `jobs` threads. With `twice`, each seed runs again and must
+/// give the same hash. A thread stops at its first failure when `stop` is set.
+pub fn sweep(
+    start: u64, count: u64, steps: u64, canary: durq.core.Canary, jobs: u64, twice: bool, stop: bool, look_inside: bool,
+) -> Sweep needs { std.tasks.Tasks } requires jobs > 0 {
+    let keep = first(steps)
+    let parts = std.tasks.for_n_bounded(jobs, jobs) { j =>
+        let out = Sweep { seeds: 0, tally: Tally.zero(), failed: [] }
+        let i = j
+        while i < count {
+            let seed = start + i
+            let r = run_with(seed, keep, canary, look_inside, false)
+            out.seeds += 1
+            out.tally.add(r.tally)
+            if r.violation is .Some(v) { out.failed.push((seed, v.clone())); if stop { break } }
+            else if twice && run_with(seed, keep, canary, look_inside, false).hash != r.hash {
+                out.failed.push((seed, Violation { id: "determinism", why: "two runs of one seed gave different hashes", step: steps }))
+                if stop { break }
+            }
+            i += jobs
+        }
+        out
+    }
+    let all = Sweep { seeds: 0, tally: Tally.zero(), failed: [] }
+    for p in parts {
+        all.seeds += p.seeds
+        all.tally.add(p.tally)
+        for f in p.failed { all.failed.push(f.clone()) }
+    }
+    // Earliest failing step first: those shrink fastest and furthest.
+    all.failed.sort_by { (a: (u64, Violation), b: (u64, Violation)) -> Ordering =>
+        if a.1.step == b.1.step { a.0.cmp(b.0) } else { a.1.step.cmp(b.1.step) }
+    }
+    all
+}
+
+/// A failure written out for a person: how to replay it, the steps, and what was left on disk.
+pub fn write_up(seed: u64, canary: durq.core.Canary, keep: Vec<u64>, before: u64, runs: u64) -> str {
+    let r = run(seed, keep, canary, true)
+    let out = "replay: durq sim --replay ${token(seed, canary, keep)}\n"
+    if r.violation is .Some(v) { out.push("broke:  ${v.id}, ${v.why}\n") } else { out.push("broke:  nothing\n") }
+    out.push("shrunk: $before steps to ${keep.len()} in $runs runs\n\nsteps\n")
+    for l in r.trace { out.push("  $l\n") }
+    out.push("\ndisk\n")
+    for l in r.disk { out.push("  $l\n") }
+    out
+}
