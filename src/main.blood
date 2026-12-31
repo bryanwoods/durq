@@ -1,0 +1,5 @@
+namespace durq
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("durq: the server and CLI arrive in M5\n")?
+}

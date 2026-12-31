@@ -1,0 +1,132 @@
+/// The oracle: the queue's semantics written as plainly as possible, with no log and no sharing of
+/// the real state machine. Only the backoff arithmetic is common, and it has its own tests.
+namespace durq.sim
+
+@derive(Copy, Eq, Show)
+pub enum Fate { Ready, Leased, Done, Dead }
+
+pub struct Entry {
+    pub queue: str,
+    pub payload: Vec<u8>,
+    pub run_at: i64,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub fate: Fate,
+    pub deadline: u64,
+}
+
+/// Job `id` lives at index `id - 1` for ever, whatever becomes of it.
+pub struct Model { pub all: Vec<Entry> }
+
+pub fn Model.new() -> Model { Model { all: [] } }
+
+priv fn retry(mut e: Entry, run_at: i64) {
+    if e.attempt < e.max_attempts { e.fate = .Ready; e.run_at = run_at } else { e.fate = .Dead }
+}
+
+pub fn Model.expire(mut m: Model, now: durq.core.Now) {
+    for i in 0..m.all.len() {
+        if m.all[i].fate is .Leased && now.mono >= m.all[i].deadline {
+            let wait = durq.core.backoff_ns(m.all[i].attempt, durq.core.mix(now.random, i + 1))
+            retry(mut m.all[i], durq.core.after(now.wall, wait))
+        }
+    }
+}
+
+pub fn Model.enqueue(mut m: Model, queue: str, payload: [u8], run_at: i64, max_attempts: u32) -> u64 {
+    m.all.push(Entry {
+        queue: queue.clone(), payload: payload.to_vec(), run_at, attempt: 0, max_attempts,
+        fate: .Ready, deadline: 0,
+    })
+    m.all.len()
+}
+
+/// Picks the best due job, `max` times over.
+pub fn Model.lease(mut m: Model, queue: str, max: u64, lease_for: u64, now: durq.core.Now) -> Vec<durq.core.Token> {
+    m.expire(now)
+    let out: Vec<durq.core.Token> = []
+    for _ in 0..max {
+        let best: Option<u64> = .None
+        for i in 0..m.all.len() {
+            if m.all[i].fate is .Ready && m.all[i].run_at <= now.wall && m.all[i].queue == queue {
+                let better = match best { .Some(b) => m.all[i].run_at < m.all[b].run_at, .None => true }
+                if better { best = .Some(i) }
+            }
+        }
+        let .Some(i) = best else { break }
+        m.all[i].fate = .Leased
+        m.all[i].attempt += 1
+        m.all[i].deadline = now.mono + lease_for
+        out.push(durq.core.Token { id: i + 1, attempt: m.all[i].attempt })
+    }
+    out
+}
+
+/// The index `t` currently holds, if its lease is live.
+priv fn held(m: Model, t: durq.core.Token) -> Option<u64> {
+    if t.id == 0 || t.id > m.all.len() { return .None }
+    let i = t.id - 1
+    if m.all[i].fate is .Leased && m.all[i].attempt == t.attempt { .Some(i) } else { .None }
+}
+
+pub fn Model.ack(mut m: Model, t: durq.core.Token, now: durq.core.Now) -> bool {
+    m.expire(now)
+    let .Some(i) = held(m, t) else { return false }
+    m.all[i].fate = .Done
+    true
+}
+
+pub fn Model.nack(mut m: Model, t: durq.core.Token, retry_in: Option<u64>, now: durq.core.Now) -> bool {
+    m.expire(now)
+    let .Some(i) = held(m, t) else { return false }
+    let wait = match retry_in {
+        .Some(d) => d,
+        .None => durq.core.backoff_ns(t.attempt, durq.core.mix(now.random, t.id)),
+    }
+    retry(mut m.all[i], durq.core.after(now.wall, wait))
+    true
+}
+
+pub fn Model.extend(mut m: Model, t: durq.core.Token, by: u64, now: durq.core.Now) -> bool {
+    m.expire(now)
+    let .Some(i) = held(m, t) else { return false }
+    m.all[i].deadline += by
+    true
+}
+
+/// A crash and restart: every lease ends, and a job on its last attempt is dead.
+pub fn Model.crash(mut m: Model) {
+    for i in 0..m.all.len() {
+        if m.all[i].fate is .Leased {
+            let at = m.all[i].run_at
+            retry(mut m.all[i], at)
+        }
+    }
+}
+
+/// The first difference from the real state, or `.None` when they agree on every job.
+pub fn Model.diff(m: Model, s: durq.core.State) -> Option<str> {
+    if s.next_id != m.all.len() + 1 { return .Some("next_id ${s.next_id}, model has ${m.all.len()} jobs") }
+    let live: u64 = 0
+    for i in 0..m.all.len() {
+        let id = i + 1
+        let e = m.all[i]
+        match s.jobs.get_view(id) {
+            .None => if !(e.fate is .Done) { return .Some("job $id missing, model says ${e.fate}") },
+            .Some(j) => {
+                live += 1
+                let same = match j.phase {
+                    .Ready => e.fate is .Ready && j.run_at == e.run_at,
+                    .Leased => e.fate is .Leased && j.deadline == e.deadline,
+                    .Dead => e.fate is .Dead,
+                }
+                if !same || j.attempt != e.attempt || j.max_attempts != e.max_attempts
+                    || j.queue != e.queue || j.payload != e.payload {
+                    return .Some("job $id is ${j.phase} attempt ${j.attempt}, model says ${e.fate} attempt ${e.attempt}")
+                }
+            },
+        }
+    }
+    if live != s.jobs.len() { return .Some("the state holds jobs the model never saw") }
+    .None
+}

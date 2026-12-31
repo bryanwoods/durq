@@ -1,0 +1,42 @@
+namespace durq.core.state_tests
+
+test "backoff doubles from 1 s to a 10 min cap with at most 20% jitter" {
+    assert durq.core.backoff_ns(1, 0) == 1000000000
+    assert durq.core.backoff_ns(4, 0) == 8000000000
+    assert durq.core.backoff_ns(4000000000, 0) == 600000000000
+    for a in 1..=20u32 {
+        let base = durq.core.backoff_ns(a, 0)
+        for r in [1u64, 12345678901, std.u64.MAX] {
+            let d = durq.core.backoff_ns(a, r)
+            assert d >= base && d <= base + base / 5
+        }
+    }
+    assert durq.core.after(std.i64.MAX - 5, 100) == std.i64.MAX
+    assert durq.core.after(-50, 20) == -30
+}
+
+test "a crash on the last attempt buries the job instead of leasing it past its limit" {
+    let m = durq.core.Machine.new()
+    let log: Vec<durq.core.Record> = []
+    let now = durq.core.Now { mono: 0, wall: 0, random: 0 }
+    let id = m.enqueue("q", std.bytes.of_str("x"), 0, 1, mut log)?
+    assert m.lease("q", 1, 10, now, mut log)?.len() == 1
+    m.state.end_leases()
+    assert m.stats("q") == durq.core.Stats { ready: 0, leased: 0, dead: 1, done: 0 }
+    assert m.lease("q", 1, 10, now, mut log)?.len() == 0
+    assert id == 1
+}
+
+test "two acks of one token in the same batch: only the first succeeds" {
+    let m = durq.core.Machine.new()
+    let log: Vec<durq.core.Record> = []
+    let now = durq.core.Now { mono: 0, wall: 0, random: 0 }
+    let _ = m.enqueue("q", [], 0, 5, mut log)?
+    let t = m.lease("q", 1, 10, now, mut log)?[0].token
+    m.ack(t, now, mut log)?
+    let second = try { m.ack(t, now, mut log)?; "ok" } catch {
+        durq.core.Reject.StaleLease => "stale",
+        _ => "other",
+    }
+    assert second == "stale"
+}

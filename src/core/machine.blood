@@ -1,0 +1,122 @@
+/// The queue's decisions: requests and times in, log records and answers out. Still pure; the caller
+/// passes the clock readings and a random draw. Each operation applies its own records at once, so a
+/// second request in the same commit batch is judged against the first. The caller must withhold
+/// every answer until the emitted records are durable.
+namespace durq.core
+
+@derive(Copy)
+pub struct Now { pub mono: u64, pub wall: i64, pub random: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Reject { StaleLease, TooLarge, BadAttempts }
+
+@derive(Eq)
+pub struct Lease { pub token: Token, pub payload: Vec<u8> }
+
+@derive(Copy, Eq, Show)
+pub struct Stats { pub ready: u64, pub leased: u64, pub dead: u64, pub done: u64 }
+
+pub struct Machine { pub state: State }
+
+pub fn Machine.new() -> Machine { Machine { state: State.new() } }
+
+priv fn emit(mut m: Machine, move r: Record, mut log: Vec<Record>) fails { BadRecord } {
+    m.state.apply(r)?
+    log.push(move r)
+}
+
+/// Releases `t` for a retry at `run_at`, or buries it when its attempts are spent.
+priv fn release(mut m: Machine, t: Token, run_at: i64, mut log: Vec<Record>) fails { BadRecord } {
+    let spent = match m.state.jobs.get_view(t.id) {
+        .Some(j) => j.attempt >= j.max_attempts,
+        .None => fail BadRecord { id: t.id },
+    }
+    if spent { emit(mut m, .Dead { id: t.id, attempt: t.attempt }, mut log)? }
+    else { emit(mut m, .Nack { id: t.id, attempt: t.attempt, run_at }, mut log)? }
+}
+
+/// Expires every lease whose deadline has passed. Runs before each operation, so a late token is
+/// already stale when it is checked.
+pub fn Machine.sweep(mut m: Machine, now: Now, mut log: Vec<Record>) fails { BadRecord } {
+    let late: Vec<Token> = []
+    for j in m.state.jobs.values_view() {
+        if j.phase is .Leased && j.deadline <= now.mono { late.push(Token { id: j.id, attempt: j.attempt }) }
+    }
+    late.sort_by { (a: Token, b: Token) -> Ordering => a.id.cmp(b.id) }
+    for t in late {
+        release(mut m, t, after(now.wall, backoff_ns(t.attempt, mix(now.random, t.id))), mut log)?
+    }
+}
+
+pub fn Machine.enqueue(
+    mut m: Machine, queue: str, payload: [u8], run_at: i64, max_attempts: u32, mut log: Vec<Record>,
+) -> u64 fails { Reject, BadRecord } {
+    if queue.len() > MAX_QUEUE_NAME || payload.len() > MAX_PAYLOAD { fail Reject.TooLarge }
+    if max_attempts == 0 { fail Reject.BadAttempts }
+    let id = m.state.next_id
+    emit(mut m, .Enqueue { id, queue: queue.clone(), payload: payload.to_vec(), run_at, max_attempts }, mut log)?
+    id
+}
+
+/// Leases up to `max` due jobs, earliest `run_at` first and then by id (G6).
+pub fn Machine.lease(
+    mut m: Machine, queue: str, max: u64, lease_for: u64, now: Now, mut log: Vec<Record>,
+) -> Vec<Lease> fails { BadRecord } {
+    m.sweep(now, mut log)?
+    let due: Vec<(i64, u64)> = []
+    for j in m.state.jobs.values_view() {
+        if j.phase is .Ready && j.run_at <= now.wall && j.queue == queue { due.push((j.run_at, j.id)) }
+    }
+    due.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    }
+    let deadline = if lease_for > std.u64.MAX - now.mono { std.u64.MAX } else { now.mono + lease_for }
+    let out: Vec<Lease> = []
+    for d in due {
+        if out.len() >= max { break }
+        let id = d.1
+        let (attempt, payload) = match m.state.jobs.get_view(id) {
+            .Some(j) => (j.attempt + 1, j.payload.clone()),
+            .None => fail BadRecord { id },
+        }
+        emit(mut m, .Lease { id, attempt }, mut log)?
+        let _ = m.state.jobs.modify(id) { mut j => j.deadline = deadline }
+        out.push(Lease { token: Token { id, attempt }, payload: move payload })
+    }
+    out
+}
+
+pub fn Machine.ack(mut m: Machine, t: Token, now: Now, mut log: Vec<Record>) fails { Reject, BadRecord } {
+    m.sweep(now, mut log)?
+    if !m.state.holds(t) { fail Reject.StaleLease }
+    emit(mut m, .Ack { id: t.id, attempt: t.attempt }, mut log)?
+}
+
+/// Gives a job back. `retry_in` overrides the backoff.
+pub fn Machine.nack(
+    mut m: Machine, t: Token, retry_in: Option<u64>, now: Now, mut log: Vec<Record>,
+) fails { Reject, BadRecord } {
+    m.sweep(now, mut log)?
+    if !m.state.holds(t) { fail Reject.StaleLease }
+    let delay = match retry_in { .Some(d) => d, .None => backoff_ns(t.attempt, mix(now.random, t.id)) }
+    release(mut m, t, after(now.wall, delay), mut log)?
+}
+
+/// Moves the expiry to `by` past its current value. Never logged, like every deadline.
+pub fn Machine.extend(mut m: Machine, t: Token, by: u64, now: Now, mut log: Vec<Record>) fails { Reject, BadRecord } {
+    m.sweep(now, mut log)?
+    if !m.state.holds(t) { fail Reject.StaleLease }
+    let _ = m.state.jobs.modify(t.id) { mut j =>
+        j.deadline = if by > std.u64.MAX - j.deadline { std.u64.MAX } else { j.deadline + by }
+    }
+}
+
+pub fn Machine.stats(m: Machine, queue: str) -> Stats {
+    let out = Stats { ready: 0, leased: 0, dead: 0, done: m.state.done.get(queue) ?? 0 }
+    for j in m.state.jobs.values_view() {
+        if j.queue == queue {
+            match j.phase { .Ready => out.ready += 1, .Leased => out.leased += 1, .Dead => out.dead += 1 }
+        }
+    }
+    out
+}

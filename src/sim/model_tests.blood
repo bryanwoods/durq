@@ -1,0 +1,69 @@
+namespace durq.sim.model_tests
+
+/// Times move in whole seconds so that clocks land exactly on deadlines, where off-by-ones live.
+priv const SECOND: u64 = 1000000000
+
+/// Random operations against the real machine and the oracle. Every answer and every job must agree
+/// after every step, and replaying the emitted log must rebuild the same durable state.
+test "the state machine agrees with the reference model" (seed: u64, mut t: std.Tape) {
+    let real = durq.core.Machine.new()
+    let model = durq.sim.Model.new()
+    let log: Vec<durq.core.Record> = []
+    let tokens: Vec<durq.core.Token> = []
+    let mono: u64 = 0
+    let wall: i64 = 1000000000000
+    let steps = t.pick(120)
+    for _ in 0..steps {
+        let now = durq.core.Now { mono, wall, random: t.pick(1000000000000) }
+        let q = if t.bool() { "a" } else { "b" }
+        let tok = if tokens.len() > 0 { tokens[t.pick(tokens.len())] } else { durq.core.Token { id: 9, attempt: 1 } }
+        match t.pick(9) {
+            0 | 1 => {
+                let at = durq.core.after(wall, t.pick(3) * SECOND)
+                let max = (1 + t.pick(3)).to_u32()
+                let body = [t.pick(256).to_u8()]
+                assert real.enqueue(q, body, at, max, mut log)? == model.enqueue(q, body, at, max)
+            },
+            2 | 3 => {
+                let n = 1 + t.pick(3)
+                let span = (1 + t.pick(4)) * SECOND
+                let got = real.lease(q, n, span, now, mut log)?
+                let want = model.lease(q, n, span, now)
+                assert got.len() == want.len()
+                for i in 0..want.len() {
+                    assert got[i].token == want[i]
+                    assert got[i].payload == model.all[want[i].id - 1].payload
+                    tokens.push(want[i])
+                }
+            },
+            4 => {
+                let ok = try { real.ack(tok, now, mut log)?; true } catch { durq.core.Reject.StaleLease => false, _ => ? }
+                assert ok == model.ack(tok, now)
+            },
+            5 => {
+                let wait: Option<u64> = if t.bool() { .Some(t.pick(3) * SECOND) } else { .None }
+                let ok = try { real.nack(tok, wait, now, mut log)?; true } catch { durq.core.Reject.StaleLease => false, _ => ? }
+                assert ok == model.nack(tok, wait, now)
+            },
+            6 => {
+                let by = t.pick(4) * SECOND
+                let ok = try { real.extend(tok, by, now, mut log)?; true } catch { durq.core.Reject.StaleLease => false, _ => ? }
+                assert ok == model.extend(tok, by, now)
+            },
+            7 => {
+                mono += t.pick(5) * SECOND
+                wall += t.int_span(-20, 20) * 1000000000
+            },
+            _ => {
+                // A crash rebuilds the state from nothing but the log.
+                let again = durq.core.State.new()
+                for r in log { again.apply(r)? }
+                again.end_leases()
+                real.state = move again
+                model.crash()
+            },
+        }
+        let d = model.diff(real.state)
+        if d is .Some(why) { std.test.fail_msg(why) }
+    }
+}

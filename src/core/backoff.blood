@@ -1,0 +1,29 @@
+namespace durq.core
+
+pub const BACKOFF_BASE_NS: u64 = 1000000000
+pub const BACKOFF_CAP_NS: u64 = 600000000000
+
+/// The wait after failed attempt number `attempt`: 1 s doubling to a 10 min cap, plus up to 20%
+/// jitter taken from `random`.
+pub fn backoff_ns(attempt: u32, random: u64) -> u64 {
+    let base = BACKOFF_BASE_NS
+    for _ in 1..attempt.to_u64() {
+        base = base * 2
+        if base >= BACKOFF_CAP_NS { base = BACKOFF_CAP_NS; break }
+    }
+    base + random % (base / 5 + 1)
+}
+
+/// Spreads one random draw over the jobs of one sweep, so jobs expiring together retry apart.
+@overflow(wrap)
+pub fn mix(random: u64, id: u64) -> u64 {
+    let x = random ^ (id * 0x9E3779B97F4A7C15)
+    let y = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    y ^ (y >> 27)
+}
+
+/// `wall + delay`, stopping at the end of time rather than trapping.
+pub fn after(wall: i64, delay: u64) -> i64 {
+    let room = if wall >= 0 { (std.i64.MAX - wall).to_u64() } else { std.i64.MAX.to_u64() }
+    if delay >= room { std.i64.MAX } else { wall + delay.to_i64() }
+}

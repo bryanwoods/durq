@@ -1,0 +1,111 @@
+/// The durable half of the queue: what the log says, and nothing else. Every change is a `Record`;
+/// replaying the same records always gives the same `State`. Pure: no clock, disk or randomness.
+namespace durq.core
+
+pub const MAX_QUEUE_NAME: u64 = 128
+pub const MAX_PAYLOAD: u64 = 1048576
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Ready, Leased, Dead }
+
+@derive(Eq)
+pub struct Job {
+    pub id: u64,
+    pub queue: str,
+    pub payload: Vec<u8>,
+    /// Wall-clock nanoseconds since the epoch.
+    pub run_at: i64,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub phase: Phase,
+    /// Monotonic lease expiry. Volatile: never logged, meaningless unless `phase` is `Leased`.
+    pub deadline: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Token { pub id: u64, pub attempt: u32 }
+
+@derive(Eq)
+pub enum Record {
+    Enqueue { id: u64, queue: str, payload: Vec<u8>, run_at: i64, max_attempts: u32 },
+    Lease { id: u64, attempt: u32 },
+    Ack { id: u64, attempt: u32 },
+    Nack { id: u64, attempt: u32, run_at: i64 },
+    Dead { id: u64, attempt: u32 },
+}
+
+/// A record that cannot follow the state it was applied to: a corrupt log or a bug, never bad input.
+@derive(Copy, Eq, Show)
+pub struct BadRecord { pub id: u64 }
+
+pub struct State {
+    pub jobs: Map<u64, Job>,
+    pub next_id: u64,
+    /// Completed jobs per queue. The jobs themselves are dropped on ack.
+    pub done: Map<str, u64>,
+}
+
+pub fn State.new() -> State { State { jobs: Map.new(), next_id: 1, done: Map.new() } }
+
+/// Applies one record. A `Lease` may follow a job still marked leased, because a crash ends every
+/// lease without writing a record.
+pub fn State.apply(mut s: State, r: Record) fails { BadRecord } {
+    match r {
+        .Enqueue { id, queue, payload, run_at, max_attempts } => {
+            if id < s.next_id || max_attempts == 0 { fail BadRecord { id } }
+            s.next_id = id + 1
+            s.jobs.insert(id, Job {
+                id, queue: queue.clone(), payload: payload.clone(), run_at, attempt: 0,
+                max_attempts, phase: .Ready, deadline: 0,
+            })
+        },
+        .Lease { id, attempt } => {
+            let i = s.jobs.index_of(id) catch { NotFound {} => fail BadRecord { id } }
+            let ok = false
+            s.jobs.with_value_mut(i) { mut j =>
+                if !(j.phase is .Dead) && attempt == j.attempt + 1 && attempt <= j.max_attempts {
+                    j.attempt = attempt
+                    j.phase = .Leased
+                    j.deadline = 0
+                    ok = true
+                }
+            }
+            if !ok { fail BadRecord { id } }
+        },
+        .Ack { id, attempt } => {
+            if !s.holds(Token { id, attempt }) { fail BadRecord { id } }
+            if s.jobs.remove(id) is .Some(j) {
+                let n = s.done.get(j.queue) ?? 0
+                s.done.insert(j.queue.clone(), n + 1)
+            }
+        },
+        .Nack { id, attempt, run_at } => {
+            if !s.holds(Token { id, attempt }) { fail BadRecord { id } }
+            let _ = s.jobs.modify(id) { mut j => j.phase = .Ready; j.run_at = run_at; j.deadline = 0 }
+        },
+        .Dead { id, attempt } => {
+            if !s.holds(Token { id, attempt }) { fail BadRecord { id } }
+            let _ = s.jobs.modify(id) { mut j => j.phase = .Dead; j.deadline = 0 }
+        },
+    }
+}
+
+/// Whether `t` names the job's current lease. It says nothing about expiry: see `Machine`.
+pub fn State.holds(s: State, t: Token) -> bool {
+    match s.jobs.get_view(t.id) {
+        .Some(j) => j.phase is .Leased && j.attempt == t.attempt,
+        .None => false,
+    }
+}
+
+/// Ends every lease, as a restart must: monotonic time does not survive one. A job whose last
+/// permitted attempt was in flight goes to the dead letters, since leasing it again would break G5.
+/// Derived from the log alone, so it needs no record and running it twice changes nothing (G7).
+pub fn State.end_leases(mut s: State) {
+    s.jobs.for_each_mut { _, mut j =>
+        if j.phase is .Leased {
+            j.phase = if j.attempt >= j.max_attempts { .Dead } else { .Ready }
+            j.deadline = 0
+        }
+    }
+}
