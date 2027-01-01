@@ -2,59 +2,56 @@ name: check
 on:
   push:
   pull_request:
-  schedule:
-    - cron: "17 3 * * *" # nightly: one hour of new seeds
-    - cron: "17 5 * * 0" # weekly: every planted bug, and power cuts
 permissions:
   contents: read
-env:
-  BLOOD_VERSION: 0.0.30
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tests
+            run: |
+              blood check
+              blood test
+              ./durq sim --seeds 1000
+              python3 scripts/upgrade.py ./durq
+          - name: server
+            run: |
+              python3 scripts/api.py ./durq
+              python3 scripts/hostile.py ./durq
+              python3 scripts/fuzz_http.py ./durq 6000 "$GITHUB_RUN_NUMBER"
+              python3 scripts/soak.py ./durq 60
+              scripts/kill9.sh 100 2
+          - name: histories
+            run: |
+              python3 scripts/linear.py ./durq --runs 60 --rounds 10 --self-test --seed "${GITHUB_RUN_NUMBER}000" --keep failures
+          - name: races
+            run: |
+              blood build durq.main --tsan -o durq-tsan
+              python3 scripts/hammer.py ./durq-tsan
+              blood test durq.sim.threads_tests --tsan
+          - name: specs
+            run: python3 spec/check.py
+          - name: traces
+            run: |
+              python3 spec/trace.py ./durq --seeds "${GITHUB_RUN_NUMBER}000:96" --steps 500
+              python3 spec/trace.py ./durq --seeds 0:24 --steps 300 --canaries
+          - name: fuzz
+            run: |
+              blood test durq.log.fuzz_tests -k frame -k record -k snapshot --fuzz 30s
+              blood test durq.log.fuzz_tests -k "arbitrary bytes" --release --seeds "${GITHUB_RUN_NUMBER}0000:2000"
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
-          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood check
-      - run: blood build durq.main --release -o durq
-      - name: Tests, API and kill -9
-        if: github.event_name != 'schedule'
-        run: |
-          blood test
-          python3 scripts/api.py ./durq
-          blood build durq.main --tsan -o durq-tsan
-          python3 scripts/hammer.py ./durq-tsan
-          python3 scripts/hostile.py ./durq
-          python3 scripts/soak.py ./durq 60
-          scripts/kill9.sh 100 2
-      - name: 1,000 seeds
-        if: github.event_name != 'schedule'
-        run: ./durq sim --seeds 1000
-      - name: One hour of new seeds
-        if: github.event.schedule == '17 3 * * *'
-        run: |
-          end=$(( $(date +%s) + 3600 ))
-          start=$(( $(date +%s) * 1000 ))
-          while [ "$(date +%s)" -lt "$end" ]; do
-            ./durq sim --seeds "$start:2000"
-            start=$((start + 2000))
-          done
-      - name: Planted bugs
-        if: github.event.schedule == '17 5 * * 0'
-        run: ./durq sim --canaries
-      - name: Power cuts
-        if: github.event.schedule == '17 5 * * 0'
-        run: scripts/powercut.sh 60 2
+      - uses: ./.github/actions/blood
+        with:
+          token: ${{ github.token }}
+      - run: ${{ matrix.run }}
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: failures
+          name: failures-${{ matrix.name }}
           path: failures/

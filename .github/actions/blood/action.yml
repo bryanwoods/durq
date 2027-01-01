@@ -1,0 +1,19 @@
+name: Install Blood
+description: Installs the pinned toolchain and builds durq
+inputs:
+  token:
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        BLOOD_VERSION: 0.0.30
+      run: |
+        sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+        curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    - shell: bash
+      run: blood build durq.main --release -o durq
