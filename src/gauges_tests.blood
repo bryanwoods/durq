@@ -1,0 +1,87 @@
+/// The numbers behind /metrics, and the edges of the rules that use them.
+namespace durq.gauges_tests
+
+priv fn on_disk() -> (u64, u64) needs { durq.Disk } fails { durq.IoError } {
+    let (wal, snap): (u64, u64) = (0, 0)
+    for n in durq.Disk.list("/q")? {
+        let len = durq.Disk.read_all("/q/$n")?.len()
+        if n.ends_with(".seg") { wal += len }
+        if n.ends_with(".snap") { snap += len }
+    }
+    (wal, snap)
+}
+
+priv fn full(q: durq.Queue, size: u64) -> bool needs { durq.Disk, durq.Clock } fails { durq.core.Reject, durq.QueueFailed } {
+    try { let _ = q.enqueue("q", [7u8 for _ in 0..size], durq.EnqueueOpts { run_at: .Some(0) })?; false }
+        catch { durq.core.Reject.Full => true, _ => ? }
+}
+
+test "gauges count what happened and match the files" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config { segment_bytes: 300, compact_min_bytes: 100000, max_live_bytes: 1000 })?
+        defer q.abandon()
+        let g = q.gauges()
+        assert g.jobs == 0 && g.live_bytes == 0 && g.records == 0 && g.commits == 0 && g.compactions == 0 && g.refused_full == 0
+        assert g.wal_bytes == durq.log.SEGMENT_HEAD
+        for _ in 0..5u64 { assert !full(q, 10)? }
+        let held = q.lease("q", 2, 1000000000)?
+        q.ack(held[0].token)?
+        let g = q.gauges()
+        assert g.jobs == 4 && g.records == 8 && g.commits == 7
+        assert g.live_bytes == 4 * (64 + 1 + 10)
+        assert g.wal_bytes == on_disk()?.0
+        let all: u64 = 0
+        for b in g.commit_buckets { all += b }
+        assert all == g.commits
+        q.compact()?
+        let g = q.gauges()
+        assert g.compactions == 1 && g.wal_bytes == on_disk()?.0 && g.jobs == 4 && g.records == 8
+        // 300 bytes are live and the limit is 1000. An enqueue is judged with 129 bytes of overhead.
+        assert !full(q, 571)?
+        assert q.gauges().refused_full == 0
+        assert q.drop_job(6)? == ()
+        assert full(q, 572)?
+        assert q.gauges().refused_full == 1
+        assert q.space_needed() > 0
+    }
+}
+
+test "a slow commit goes in the bucket for its time" {
+    assert durq.COMMIT_BUCKETS_US == [500u64, 1000, 2500, 5000, 10000, 25000, 100000, 500000, 2500000]
+    for i in 0..=9u64 {
+        let limit = if i < 9 { durq.COMMIT_BUCKETS_US[i] * 1000 } else { 9000000000 }
+        provide { durq.SimDisk(), SlowClock(limit) } {
+            let q = durq.Queue.open("/q", durq.Config {})?
+            defer q.abandon()
+            let _ = q.enqueue("q", [], durq.EnqueueOpts { run_at: .Some(0) })?
+            let g = q.gauges()
+            assert g.commit_ns == limit && g.commits == 1
+            for b in 0..10u64 { assert g.commit_buckets[b] == (if b == i { 1u64 } else { 0 }) }
+        }
+    }
+}
+
+/// Every reading of the monotonic clock is `step` after the one before.
+priv layer SlowClock(step: u64): durq.Clock {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn wall_now() -> i64 { 0 }
+    fn mono_now() -> u64 { n.fetch_add(step, .SeqCst) }
+    fn sleep(_ns: u64) {}
+}
+
+test "a segment is rolled only when the next batch would not fit" {
+    for (limit, files) in [(1000u64, 1u64), (999, 2)] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            // A batch is judged without its own marker: 41 bytes of record around the payload.
+            let first = durq.log.SEGMENT_HEAD + durq.log.MARK + 38 + 1
+            let q = durq.Queue.open("/q", durq.Config { segment_bytes: limit })?
+            defer q.abandon()
+            assert !full(q, 0)?
+            let used = q.gauges().wal_bytes
+            let record = used - durq.log.SEGMENT_HEAD - durq.log.MARK
+            assert used < first + 10
+            assert !full(q, 1000 - used - record)?
+            assert durq.log.survey(durq.Disk.list("/q")?).0.len() == files
+        }
+    }
+}

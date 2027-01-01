@@ -1,0 +1,124 @@
+/// The exact edges of what the decoders accept.
+namespace durq.log.edges_tests
+
+/// A snapshot built field by field. Every checksum is right.
+priv struct Snap { priv lsn: u64 = 100, priv next_id: u64 = 9, priv count: u64 = 1, priv id: u64 = 8, priv phase: u8 = 0, priv done: u64 = 99,
+    priv head_extra: bool = false, priv done_extra: bool = false, priv job_extra: bool = false, priv cut: u64 = 0 }
+
+priv fn build(s: Snap) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = durq.log.begin(mut out, durq.log.T_SNAP_HEAD)
+    out.push_u64_le(s.lsn)
+    out.push_u64_le(s.next_id)
+    out.push_u64_le(s.count)
+    if s.head_extra { out.push(0) }
+    durq.log.seal(mut out, at)
+    let at = durq.log.begin(mut out, durq.log.T_SNAP_DONE)
+    out.push_u64_le(s.done)
+    durq.log.put_bytes(mut out, [113u8])
+    if s.done_extra { out.push(0) }
+    durq.log.seal(mut out, at)
+    let at = durq.log.begin(mut out, durq.log.T_SNAP_JOB)
+    out.push_u64_le(s.id)
+    out.push_u64_le(0)
+    out.push_u32_le(if s.phase == 0 { 0 } else { 1 })
+    out.push_u32_le(1)
+    out.push(s.phase)
+    durq.log.put_bytes(mut out, [113u8])
+    durq.log.put_bytes(mut out, [])
+    if s.job_extra { out.push(0) }
+    out.truncate(out.len() - s.cut)
+    durq.log.seal(mut out, at)
+    let crc = std.hash.crc32c(out)
+    out.push_u32_le(crc)
+    out
+}
+
+priv fn reads(s: Snap) -> bool { (try durq.log.decode_snapshot(build(s), s.lsn)) is .Ok(_) }
+
+test "a snapshot is accepted up to its limits and no further" {
+    let most = durq.core.MAX_COUNT
+    assert most == 9223372036854775807
+    assert reads(Snap {})
+    assert !reads(Snap { count: 0 }) && !reads(Snap { count: 2 })
+    assert reads(Snap { id: 0 }) && !reads(Snap { id: 9 }) && !reads(Snap { id: 10 })
+    assert !reads(Snap { done: 100 }) && reads(Snap { done: 0 })
+    assert reads(Snap { next_id: most }) && !reads(Snap { next_id: most + 1 })
+    assert reads(Snap { lsn: most }) && !reads(Snap { lsn: most + 1 })
+    assert reads(Snap { phase: 1 }) && reads(Snap { phase: 2 }) && !reads(Snap { phase: 3 })
+    assert !reads(Snap { head_extra: true }) && !reads(Snap { done_extra: true }) && !reads(Snap { job_extra: true })
+    // Cut short inside each field in turn: 8 + 8 + 4 + 4 + 1 + 5 + 4 bytes.
+    for cut in 1..=34u64 { assert !reads(Snap { cut }) }
+    for n in 0..4u64 { assert (try durq.log.decode_snapshot([0u8 for _ in 0..n], 1)) is .Err(_) }
+    assert (try durq.log.decode_snapshot([0u8, 0, 0, 0], 1)) is .Err(_)
+}
+
+test "a frame may be as long as the longest record and no longer" {
+    for (len, good) in [(durq.log.MAX_FRAME - 1, true), (durq.log.MAX_FRAME, false)] {
+        let out: Vec<u8> = [3u8]
+        let at = durq.log.begin(mut out, 7)
+        for _ in 0..len { out.push(1) }
+        durq.log.seal(mut out, at)
+        assert ((try durq.log.frame_at(out, 1)) is .Ok(_)) == good
+    }
+    let biggest: Vec<u8> = []
+    durq.log.encode(mut biggest, .Enqueue {
+        id: 1, queue: std.text.repeat("q", durq.core.MAX_QUEUE_NAME), payload: [0u8 for _ in 0..durq.core.MAX_PAYLOAD],
+        run_at: 0, max_attempts: 1, key: std.text.repeat("k", durq.core.MAX_KEY),
+    })
+    assert durq.log.frame_at(biggest, 0)?.end == biggest.len()
+    // One byte is the least a frame can hold.
+    let out: Vec<u8> = []
+    let at = durq.log.begin(mut out, 7)
+    durq.log.seal(mut out, at)
+    assert durq.log.frame_at(out, 0)?.end == 9
+    for n in 0..9u64 { assert (try durq.log.frame_at(out.view_of()[0..n], 0)) is .Err(_) }
+}
+
+priv fn firsts(b: [u8]) -> Option<u64> {
+    try { .Some(durq.log.batch_first(b, durq.log.frame_at(b, 0)?, 0)?) } catch { _ => .None }
+}
+
+test "only a marker in its own place counts as a batch" {
+    let out: Vec<u8> = []
+    durq.log.mark(mut out, 0, 77)
+    assert out.len() == durq.log.MARK && firsts(out) == .Some(77)
+    for (kind, at, extra, good) in [(durq.log.T_BATCH, 0u64, 0u64, true), (8u8, 0, 0, false), (durq.log.T_BATCH, 1, 0, false), (durq.log.T_BATCH, 0, 1, false)] {
+        let b: Vec<u8> = []
+        let f = durq.log.begin(mut b, kind)
+        b.push_u64_le(at)
+        b.push_u64_le(77)
+        for _ in 0..extra { b.push(0) }
+        durq.log.seal(mut b, f)
+        assert (firsts(b) is .Some(_)) == good
+    }
+    // Found wherever it is, if it starts at `from` or later.
+    for before in [0u64, 1, 30] {
+        for after in [0u64, 1, 30] {
+            let b = [durq.log.T_BATCH for _ in 0..before]
+            durq.log.mark(mut b, before, 5)
+            for _ in 0..after { b.push(durq.log.T_BATCH) }
+            assert durq.log.last_batch(b, 0) == .Some(before)
+            assert durq.log.last_batch(b, before) == .Some(before)
+            assert durq.log.last_batch(b, before + 1) is .None
+        }
+    }
+    let two: Vec<u8> = []
+    durq.log.mark(mut two, 0, 1)
+    durq.log.mark(mut two, durq.log.MARK, 2)
+    assert durq.log.last_batch(two, 0) == .Some(durq.log.MARK)
+    assert durq.log.last_batch([0u8; 24], 0) is .None
+}
+
+test "only our own file names are read" {
+    let name = durq.log.segment_name(12)
+    assert name == "wal-00000000000000000012.seg" && durq.log.snapshot_name(3) == "snap-00000000000000000003.snap"
+    assert durq.log.lsn_in(name, "wal-", ".seg") == .Some(12)
+    for other in ["wal-12.seg", "wal-00000000000000000012.seg.tmp", "xal-00000000000000000012.seg", "wal-0000000000000000001x.seg",
+                  "wal-000000000000000000012.seg", "snap-00000000000000000012.snap", "wal-99999999999999999999.seg", "LOCK", ""] {
+        assert durq.log.lsn_in(other, "wal-", ".seg") is .None
+    }
+    assert durq.log.segment_head(258) == [68u8, 85, 82, 81, 1, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0]
+    assert durq.log.segment_head_ok(durq.log.segment_head(5), 5) && !durq.log.segment_head_ok(durq.log.segment_head(5), 6)
+    assert !durq.log.segment_head_ok(durq.log.segment_head(5).view_of()[0..15], 5)
+}

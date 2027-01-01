@@ -1,0 +1,140 @@
+/// `durq inspect` is what an operator reads when the log is damaged, so what it says is pinned here.
+namespace durq.log.inspect_tests
+
+priv fn write(name: str, b: [u8]) needs { durq.Disk } fails { durq.IoError } {
+    durq.Disk.remove("/q/$name") catch { _ => {} }
+    let f = durq.Disk.open_append("/q/$name")?
+    defer durq.Disk.close(f)
+    durq.Disk.append(f, b)?
+    durq.Disk.sync(f)?
+    durq.Disk.sync_dir("/q")?
+}
+
+/// A segment of batches, each a list of records.
+priv fn segment(first: u64, batches: Vec<Vec<durq.core.Record>>) -> Vec<u8> {
+    let out = durq.log.segment_head(first)
+    let lsn = first
+    for b in batches {
+        durq.log.mark(mut out, out.len(), lsn)
+        for r in b { durq.log.encode(mut out, r) }
+        lsn += b.len()
+    }
+    out
+}
+
+priv fn ack(id: u64) -> durq.core.Record { .Ack { id, attempt: 1 } }
+
+priv fn look() -> durq.log.Report needs { durq.Disk } fails { durq.IoError } { durq.log.inspect("/q", false)? }
+
+test "inspect describes every file and record" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        write(durq.log.segment_name(1), segment(1, [[
+            durq.core.Record.Enqueue { id: 1, queue: "q", payload: [1u8, 2], run_at: -5, max_attempts: 3, key: "" },
+            durq.core.Record.Enqueue { id: 2, queue: "r", payload: [], run_at: 6, max_attempts: 1, key: "k" },
+        ], [
+            durq.core.Record.Lease { id: 1, attempt: 1 },
+            durq.core.Record.Nack { id: 1, attempt: 1, run_at: 9 },
+            durq.core.Record.Dead { id: 2, attempt: 1 },
+            durq.core.Record.Revive { id: 2, attempts: 4, run_at: 8 },
+        ]]))?
+        write(durq.log.segment_name(7), segment(7, [[durq.core.Record.Drop { id: 2, attempt: 1 }, ack(1)]]))?
+        write(durq.log.snapshot_name(7), durq.log.encode_snapshot(durq.core.State.new(), 7))?
+        let r = durq.log.inspect("/q", true)?
+        assert r.problems.len() == 0 && r.torn_tail is .None && r.records == 8
+        assert r.lines == [
+            "snap-00000000000000000007.snap: 0 jobs, 37 bytes, ok",
+            "wal-00000000000000000001.seg: 6 records from 1, 249 bytes, ok",
+            "  1  enqueue job 1 on q, 2 bytes, run_at -5, max_attempts 3",
+            "  2  enqueue job 2 on r, 0 bytes, run_at 6, max_attempts 1, key k",
+            "  3  lease   job 1 attempt 1",
+            "  4  nack    job 1 attempt 1, run_at 9",
+            "  5  dead    job 2 attempt 1",
+            "  6  revive  job 2 for 4 more attempts, run_at 8",
+            "wal-00000000000000000007.seg: 2 records from 7, 83 bytes, ok",
+            "  7  drop    job 2",
+            "  8  ack     job 1 attempt 1",
+        ]
+        let quiet = look()?
+        assert quiet.lines.len() == 3 && quiet.records == 8
+    }
+}
+
+test "inspect tells damage from an unfinished write" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        let good = segment(1, [[ack(1)], [ack(2)], [ack(3)]])
+        let batch = (good.len() - durq.log.SEGMENT_HEAD) / 3
+        let (one, two) = (durq.log.segment_name(1), durq.log.segment_name(4))
+        let middle = durq.log.SEGMENT_HEAD + batch
+        write(one, good)?
+        assert look()?.problems.len() == 0
+
+        // The last batch.
+        let b = good.clone()
+        b[b.len() - 1] = b[b.len() - 1] ^ 1
+        write(one, b)?
+        let r = look()?
+        let at = good.len() - batch + durq.log.MARK
+        assert r.problems.len() == 0 && r.torn_tail == .Some("$one stops at byte $at of ${good.len()}")
+        assert r.lines == ["$one: 2 records from 1, ${good.len()} bytes, stops at byte $at of ${good.len()}"]
+        // The same, in a segment that is not the newest.
+        write(two, segment(4, [[ack(4)]]))?
+        let r = look()?
+        assert r.problems == ["$one stops at byte $at of ${good.len()}", "$two should start at record 3"] && r.torn_tail is .None
+        durq.Disk.remove("/q/$two")?
+
+        // The marker of an earlier batch. The very next byte starts nothing, and the batch after it is good.
+        let b = good.clone()
+        b[middle + 9] = b[middle + 9] ^ 1
+        write(one, b)?
+        let r = look()?
+        assert r.problems == ["$one stops at byte $middle of ${good.len()}"] && r.torn_tail is .None && r.records == 1
+
+        // A batch copied from elsewhere, and one that skips a record.
+        let b = good.clone()
+        let _ = durq.log.mark(mut b, 5, 4)
+        write(one, b)?
+        assert look()?.problems == ["$one has a misplaced batch at byte ${good.len()}"]
+        let b = good.clone()
+        let _ = durq.log.mark(mut b, b.len(), 5)
+        write(one, b)?
+        assert look()?.problems == ["$one has a misplaced batch at byte ${good.len()}"]
+
+        // A frame that checks out and means nothing.
+        let b = good.clone()
+        let f = durq.log.begin(mut b, 99)
+        b.push_u64_le(1)
+        durq.log.seal(mut b, f)
+        write(one, b)?
+        let r = look()?
+        assert r.problems == ["$one has an undecodable record at byte ${good.len()}"] && r.records == 4
+    }
+}
+
+test "inspect judges headers and snapshots" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        let (one, two) = (durq.log.segment_name(1), durq.log.segment_name(2))
+        write(one, segment(1, [[ack(1)]]))?
+        for part in [0u64, 7, 16] {
+            let head = durq.log.segment_head(if part == 16 { 9 } else { 2 })
+            write(two, head.view_of()[0..part])?
+            let r = look()?
+            assert r.problems.len() == 0 && r.torn_tail == .Some("$two was still being created") && r.lines[1] == "$two: no valid header"
+        }
+        write(two, segment(3, [[ack(1)]]))?
+        let r = look()?
+        assert r.problems == ["$two has a bad header"] && r.torn_tail is .None
+        write(two, segment(2, [[ack(1)]]))?
+        write(one, [1u8, 2])?
+        assert look()?.problems == ["$one has a bad header", "$two should start at record 0"]
+        write(one, segment(1, [[ack(1)]]))?
+        let snap = durq.log.encode_snapshot(durq.core.State.new(), 2)
+        let name = durq.log.snapshot_name(2)
+        snap[9] = snap[9] ^ 1
+        write(name, snap)?
+        let r = look()?
+        assert r.problems == ["$name does not check out at byte 33"] && r.lines[0] == "$name: BAD at byte 33"
+    }
+}

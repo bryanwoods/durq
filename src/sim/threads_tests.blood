@@ -124,6 +124,7 @@ priv fn history(r: durq.sim.Threads) -> Vec<verify.Call<A>> {
     out
 }
 
+@tag("threads")
 test "calls from many threads are linearizable, and survive power loss" (seed: u64) {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let compactions: u64 = 0
@@ -139,6 +140,7 @@ test "calls from many threads are linearizable, and survive power loss" (seed: u
 
 /// One fsync fails while callers are queued behind it. All of them must return, and whatever was
 /// answered before must still be there after the power goes.
+@tag("threads")
 test "no thread is left waiting when an fsync fails, and no answer is taken back" (seed: u64) {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let failures: u64 = 0
@@ -152,6 +154,7 @@ test "no thread is left waiting when an fsync fails, and no answer is taken back
 }
 
 /// The checker has to be able to say no. These oracles are wrong, so real histories must not fit them.
+@tag("threads")
 test "histories do not fit a queue that leases twice or forgets keys" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         for bug in [Bug.LeaseTwice, Bug.ForgetKey] {
