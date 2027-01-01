@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 env:
-  BLOOD_VERSION: 0.0.29
+  BLOOD_VERSION: 0.0.30
 jobs:
   check:
     runs-on: ubuntu-24.04

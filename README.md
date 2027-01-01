@@ -329,11 +329,11 @@ Request and response bodies are JSON. Payloads are base64, up to 1 MiB decoded. 
 
 ## Building and running
 
-durq needs Clang and Blood 0.0.29. It has been tested on macOS and Linux, on arm64.
+durq needs Clang and Blood 0.0.30. It has been tested on macOS and Linux, on arm64.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.sh -o install-blood.sh
-sh install-blood.sh --version 0.0.29
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o install-blood.sh
+sh install-blood.sh --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/bryanwoods/durq && cd durq
