@@ -1,69 +1,51 @@
 # durq
 
-**A job queue that doesn't lose your jobs, and a simulator that tries very hard to prove otherwise.**
+durq is a single-node, durable job queue with an HTTP/JSON interface. It offers at-least-once delivery with leases, retries with backoff, dead-lettering, delayed jobs and idempotent enqueue. State lives in a write-ahead log on local disk. There are no external dependencies at runtime.
 
-durq is one small server that keeps background jobs safe on disk. Hand it a job, and once it answers, that job survives crashes, `kill -9` and power cuts. Workers take jobs over plain HTTP, from any language. There is no database to run and no cluster to look after.
+Every state change is fsynced before it is acknowledged. This document describes what that does and doesn't guarantee, how those claims were tested, and how the system performs.
 
-Plenty of queues say that. Here is what happened when we tried to break this one:
+- [Using it](#using-it)
+- [Guarantees](#guarantees)
+- [Testing](#testing)
+- [Performance](#performance)
+- [Limitations](#limitations)
+- [HTTP API](#http-api)
+- [Building and running](#building-and-running)
 
-| We tried | How much | Acknowledged jobs lost |
-|---|---|---|
-| Simulated crashes, torn writes, failed fsyncs and full disks | **10.9 million crashes** in 1 billion steps | **0** |
-| Killing the server with `kill -9` under load | 1,000 times | **0** |
-| Cutting the power to a virtual Linux machine under load | 150 times | **0** |
+## Using it
 
-Then we planted 11 bugs in durq on purpose, to check that the simulator could find them. It found all 11.
-
-## What you get
-
-- **An answer means it's on disk.** durq replies only after the fsync. No "usually", no flush interval to tune.
-- **Crashed workers don't strand jobs.** Each job is leased for a limited time. If the worker disappears, the job goes to another one.
-- **Retries that take care of themselves.** Failed jobs back off and try again. Ones that keep failing are set aside for you to inspect, retry or delete.
-- **Safe to send twice.** Give a job a key, and repeating a request that timed out won't create a duplicate.
-- **Calm when the disk fills up.** New jobs are refused early, so there is always room to finish the ones you have.
-- **Honest about damage.** If the disk corrupts saved jobs, durq refuses to start and tells you where, instead of quietly skipping them. [One narrow case](DESIGN.md#files) can't be detected, and we say which.
-- **Fast because it shares.** One fsync covers everyone waiting: **20,798 durable jobs per second** from 180 clients on a laptop (Apple M5), half of them answered within 8.3 ms.
-
-## Try it in two minutes
-
-You need Clang and [Blood](https://github.com/anomalyco/blood) 0.0.29, the language durq is written in:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.sh -o install-blood.sh
-sh install-blood.sh --version 0.0.29
-export PATH="$HOME/.blood/bin:$PATH"
-```
-
-Get durq, build it and start it:
-
-```sh
-git clone https://github.com/bryanwoods/durq && cd durq
-blood build durq.main --release -o durq
-./durq serve --dir ./data
-```
-
-In another terminal, add a job, take it, and finish it:
+Any language with an HTTP client can use durq. There is no client library and no custom protocol. A producer makes one call, and a worker makes two:
 
 ```sh
 U=http://127.0.0.1:7070
-curl -d '{"payload":"aGVsbG8="}' $U/queues/mail/jobs   # {"id":1}
-curl -d '{}' $U/queues/mail/lease                      # {"jobs":[{"id":1,"attempt":1,"payload":"aGVsbG8="}]}
-curl -d '{"attempt":1}' $U/jobs/1/ack                  # finished, and gone
+
+# Producer: add a job. Payloads are opaque bytes, base64-encoded.
+curl -d '{"payload":"aGVsbG8=","key":"order-1234"}' $U/queues/mail/jobs
+# 201 {"id":1}
+
+# Worker: lease a job for 30 seconds.
+curl -d '{"lease_ms":30000}' $U/queues/mail/lease
+# 200 {"jobs":[{"id":1,"attempt":1,"payload":"aGVsbG8="}]}
+
+# Worker: acknowledge it, quoting the attempt number from the lease.
+curl -d '{"attempt":1}' $U/jobs/1/ack
+# 204
 ```
 
-Now the fun part. Add a few more jobs, `kill -9` the server, and start it again. They're all still there.
+A worker that fails calls `nack` to schedule a retry. A worker that needs longer calls `extend`. A worker that crashes does nothing: its lease expires and the job becomes available again.
 
-## A complete worker
-
-Nothing to install. This is plain Python:
+A complete worker in Python, using only the standard library:
 
 ```python
 import base64, json, time, urllib.request
 
 def call(path, body):
     request = urllib.request.Request("http://127.0.0.1:7070" + path, json.dumps(body).encode())
-    with urllib.request.urlopen(request) as answer:
-        return json.loads(answer.read() or "null")
+    with urllib.request.urlopen(request) as response:
+        return json.loads(response.read() or "null")
+
+def handle(payload):
+    print("processing", payload)
 
 while True:
     jobs = call("/queues/mail/lease", {"lease_ms": 30000})["jobs"]
@@ -71,100 +53,290 @@ while True:
         time.sleep(1)
     for job in jobs:
         try:
-            print("working on", base64.b64decode(job["payload"]))
+            handle(base64.b64decode(job["payload"]))
+            outcome = "ack"
         except Exception:
-            call(f"/jobs/{job['id']}/nack", {"attempt": job["attempt"]})  # try again later
-        else:
-            call(f"/jobs/{job['id']}/ack", {"attempt": job["attempt"]})   # done
+            outcome = "nack"
+        call(f"/jobs/{job['id']}/{outcome}", {"attempt": job["attempt"]})
 ```
-
-Jobs are delivered **at least once**. If a worker dies after doing the work but before saying so, the job runs again, so make the work safe to repeat.
-
-## Why you can believe it
-
-Crash bugs hide in moments that almost never happen: power lost between two particular writes, or a disk that fails once and then works. Ordinary tests rarely get there.
-
-durq's real queue, log and recovery code also runs inside a simulator that controls the disk and the clock. It pulls the plug at the worst times, tears writes in half, fills the disk and corrupts old data, then checks that every promise still holds. One number decides everything that happens, so **any failure can be replayed exactly**, and is automatically cut down to the few steps that matter.
-
-It earns its keep. On the day 1.0 was due, simulation number 49,457 failed: working through a full queue could fill the disk. We fixed it, made the simulated disks harsher, and ran all 100,000 again. [Read the story](WRITEUP.md), or [every bug we found](BUGS.md).
-
-Run it yourself:
-
-```sh
-./durq sim --seeds 1000    # a thousand simulated lives, in seconds
-./durq sim --canaries      # plant 11 bugs and watch them get caught
-```
-
-## Is it for you?
-
-**A good fit:** one machine, jobs you can't afford to drop, and no wish to run a database or broker just for a queue.
-
-**Not a fit:** you need several machines to share the queue, jobs delivered in strict order of priority, or a server reachable from the network without a proxy in front.
-
-**Know before you rely on it:**
-
-- durq is new and has not run in production anywhere. Start with jobs you could recreate.
-- Blood, its language, is pre-alpha.
-- There is no replication. If the disk dies, the jobs on it die too.
-- There is no login or encryption. durq listens only on the local machine, and any program there can use it.
-- Unfinished jobs are held in memory, about 1 GB per million small ones.
-- We have not yet cut the power to a physical machine, or measured speed on a Linux NVMe server.
-
-## HTTP reference
-
-Payloads are base64. Defaults are in brackets.
-
-| Request | Body | Answer |
-|---|---|---|
-| `POST /queues/{q}/jobs` | `payload`, `run_at_ms` (now), `max_attempts` (5), `key` (none) | 201 `{"id"}`, or 200 if the key's job exists |
-| `POST /queues/{q}/lease` | `max` (1, at most 64), `lease_ms` (30000) | 200 `{"jobs":[{"id","attempt","payload"}]}` |
-| `POST /jobs/{id}/ack` | `attempt` | 204: finished |
-| `POST /jobs/{id}/nack` | `attempt`, `retry_ms` (backoff) | 204: will be retried |
-| `POST /jobs/{id}/extend` | `attempt`, `by_ms` | 204: more time |
-| `POST /jobs/{id}/retry` | `attempts` (5) | 204: a dead job gets more attempts |
-| `DELETE /jobs/{id}` | | 204: the job must not be leased |
-| `GET /queues` | | 200, every queue with its counts |
-| `GET /queues/{q}/stats` | | 200 `{"ready","leased","dead","done"}` |
-| `GET /queues/{q}/dead?after=ID` | | 200, up to 64 dead jobs with larger ids |
-| `GET /healthz`, `GET /metrics` | | 200; metrics are in Prometheus format |
-
-- **`attempt`** is the number the lease gave you. It proves the job is still yours. **409** means it isn't: the job is finished, or someone else has it.
-- **507** means there is no room for new jobs. Everything else keeps working.
-- **503** means the disk failed. The server exits with the reason, and a restart recovers every acknowledged job.
-- **No answer** means the request may or may not have happened. Repeat it, with a `key` if it adds a job. A key is forgotten once its job is finished or deleted.
-
-## Commands
-
-| Command | Does |
-|---|---|
-| `durq serve --dir D` | runs the server; SIGTERM stops it cleanly |
-| `durq enqueue --dir D --queue Q TEXT` | adds a job directly, when no server is running |
-| `durq inspect --dir D` | checks the files for damage without changing anything |
-| `durq sim --seeds N` | looks for broken promises on a simulated disk |
-| `durq sim --replay TOKEN` | repeats one failure exactly |
-| `durq bench --dir D --batch N` | measures this machine's disk; use a new directory |
 
 <details>
-<summary><b>Run the whole test suite</b></summary>
+<summary>The same worker in Node.js</summary>
 
-```sh
-blood test                          # unit, model and property tests
-python3 scripts/api.py ./durq       # every route, and a real write failure
-python3 scripts/hammer.py ./durq    # many clients at once
-python3 scripts/hostile.py ./durq   # malformed, stalled and dropped requests
-python3 scripts/soak.py ./durq 90   # memory and disk use must level off
-scripts/kill9.sh 1000               # kill -9 under load, a few minutes
-scripts/powercut.sh 100             # cut a virtual machine's power; needs Docker
+```js
+const call = async (path, body) => {
+  const response = await fetch("http://127.0.0.1:7070" + path, { method: "POST", body: JSON.stringify(body) });
+  if (!response.ok) throw new Error(`${path}: ${response.status}`);
+  return response.status === 204 ? null : response.json();
+};
+
+const handle = async (payload) => console.log("processing", payload.toString());
+
+while (true) {
+  const { jobs } = await call("/queues/mail/lease", { lease_ms: 30000 });
+  if (jobs.length === 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+  for (const job of jobs) {
+    let outcome = "ack";
+    try {
+      await handle(Buffer.from(job.payload, "base64"));
+    } catch {
+      outcome = "nack";
+    }
+    await call(`/jobs/${job.id}/${outcome}`, { attempt: job.attempt });
+  }
+}
+```
+
+Save it as `worker.mjs`. It needs Node 18 or later.
+
+</details>
+
+<details>
+<summary>The same worker in Go</summary>
+
+```go
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"time"
+)
+
+type Job struct {
+	ID      uint64 `json:"id"`
+	Attempt uint32 `json:"attempt"`
+	Payload []byte `json:"payload"` // encoding/json decodes the base64
+}
+
+func call(path string, body, out any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	r, err := http.Post("http://127.0.0.1:7070"+path, "application/json", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	defer r.Body.Close()
+	if r.StatusCode >= 300 {
+		return fmt.Errorf("%s: %s", path, r.Status)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(r.Body).Decode(out)
+}
+
+func handle(payload []byte) error {
+	fmt.Printf("processing %s\n", payload)
+	return nil
+}
+
+func main() {
+	for {
+		var leased struct{ Jobs []Job }
+		if err := call("/queues/mail/lease", map[string]any{"lease_ms": 30000}, &leased); err != nil {
+			log.Fatal(err)
+		}
+		if len(leased.Jobs) == 0 {
+			time.Sleep(time.Second)
+		}
+		for _, job := range leased.Jobs {
+			outcome := "ack"
+			if handle(job.Payload) != nil {
+				outcome = "nack"
+			}
+			path := fmt.Sprintf("/jobs/%d/%s", job.ID, outcome)
+			if err := call(path, map[string]any{"attempt": job.Attempt}, nil); err != nil {
+				log.Print(err)
+			}
+		}
+	}
+}
 ```
 
 </details>
 
-## Read more
+These examples exit, or log and move on, when a request fails. A production worker should also retry lost responses and treat 409 as described [below](#responses-and-retries).
 
-- [WRITEUP.md](WRITEUP.md): the bugs, the results and the benchmarks
-- [OPERATING.md](OPERATING.md): running, monitoring, sizing, backups and recovery
-- [DESIGN.md](DESIGN.md): how it works, what is checked and what isn't
-- [BUGS.md](BUGS.md): every real bug, with a trace
-- [NOTES.md](NOTES.md): what building on Blood was like
+## Guarantees
+
+### System model
+
+durq is one process on one machine, writing to one local filesystem. The process may crash at any instruction, and the machine may lose power at any time. After a power failure, writes that were not fsynced may be lost, partially applied, or replaced with garbage, and unsynced directory operations may or may not survive. An fsync may fail, and a failed fsync may have discarded data.
+
+We assume that a successful fsync (`F_FULLFSYNC` on macOS) makes data durable. A device that acknowledges flushes it has not performed can violate every durability guarantee below.
+
+### What holds
+
+**Durability.** Once an enqueue, lease, ack, nack, extend, retry or delete is acknowledged with a 2xx, its effect survives process crashes and power loss. The one exception is deliberate: a restart ends all leases, including extended ones.
+
+**At-least-once delivery.** An acknowledged job is delivered until it is acked, exhausts its attempts, or is deleted. It may be delivered more than once. In particular, a worker that completes its work but crashes before acking will cause a redelivery, so handlers must be idempotent.
+
+**Lease exclusivity.** At most one lease on a job is valid at a time. Each delivery carries an attempt number which increases strictly over the life of the job, across restarts. Any ack, nack or extend with a superseded or expired attempt is rejected with 409. Lease deadlines use a monotonic clock, so wall-clock jumps do not affect them.
+
+Exclusivity applies to the queue's own state. A worker that is paused past its deadline can still act on external systems while a second worker holds the job. Where that matters, pass the job id and attempt number downstream as a fencing token.
+
+**Bounded attempts.** A job is delivered at most `max_attempts` times, plus any attempts granted by `retry`, then becomes dead. A crash during a delivery counts as an attempt. Dead jobs are kept until they are retried or deleted.
+
+**Idempotent enqueue.** While a job with a given key exists in a queue, enqueueing that key again returns the existing job. The key is released when the job is acked or deleted, so this protects retries of an enqueue, not deduplication over all time.
+
+**Ordering.** A lease returns due jobs by `run_at`, then by id. Because of retries and concurrent workers, this is not FIFO processing. `run_at` uses the wall clock.
+
+**Fail-stop.** After any failed write or fsync, durq stops acknowledging requests and exits. It never retries an fsync. On restart it recovers from the log.
+
+**Corruption is detected, with one exception.** Records carry CRC-32C checksums. If a record that was acknowledged has been damaged, durq refuses to open the log rather than continue without it. The exception is the most recent batch: damage there is indistinguishable from a write torn by a crash, and the batch is discarded. [DESIGN.md](DESIGN.md#files) explains why.
+
+### What does not hold
+
+**Reads can run ahead of the disk.** `stats`, `dead`, `queues` and error responses such as 409 reflect in-memory state, which may include operations whose fsync is still in progress. A crash can undo what such a response showed. Successful writes do not have this property.
+
+**An unanswered request is indeterminate.** A timeout or dropped connection means the operation may or may not have taken effect.
+
+## Testing
+
+These are tests, not proofs. They show the absence of violations in the executions we ran.
+
+### Simulation
+
+The queue, log and recovery code access the disk, clock and randomness through interfaces, so the same code runs in production and in a deterministic, single-threaded simulator. The simulated disk implements the system model above: it tears and drops unsynced writes, loses unsynced renames, fails writes and fsyncs, runs out of space, and corrupts data at rest. After each operation, responses are compared with a reference model. After each crash, the recovered state must equal the model's state at some prefix of the log that includes every acknowledged operation.
+
+For 1.0.0 we ran 100,000 seeds of 10,000 steps each:
+
+| | |
+|---|---|
+| Steps | 1,000,000,000 |
+| Crashes, including crashes during recovery and compaction | 10,930,611 |
+| Injected I/O failures | 4,803,451 |
+| Corruptions of acknowledged data | 738,032 |
+| Invariant violations | 0 |
+
+A run is a pure function of its seed, so a failure can be replayed exactly and reduced to a minimal trace. Simulation found four defects during development, including one in the release candidate that first appeared at seed 49,457. All are fixed, and [BUGS.md](BUGS.md) documents each with its trace.
+
+### Fault injection on the real server
+
+| Test | Iterations | Lost acknowledged jobs | Duplicated keyed enqueues |
+|---|---|---|---|
+| `SIGKILL` under concurrent load, macOS | 1,000 | 0 | 0 |
+| Power loss under concurrent load: a Linux VM on ext4, terminated by its host | 150 | 0 | 0 |
+
+After each restart the test reconciles every job against what clients were told, and resends unanswered enqueues with their original keys. Terminating the VM discards the guest's page cache. It does not exercise the volatile cache of a physical drive.
+
+### Other checks
+
+- **Lease protocol:** exhaustive exploration of 2 workers, 2 jobs and 2 attempts. All 205 reachable states are safe, and the implementation agrees with the model on all 893 transitions.
+- **Group commit:** exhaustive exploration of a model of three concurrent callers. In all 3,781 states, no caller is acknowledged early or left waiting. This checks a model, not the code.
+- **Corruption:** every byte of a small log is damaged in turn. Each case is refused, harmless, or within the exception described above.
+- **Concurrency and memory safety:** no reports from ThreadSanitizer under 32 concurrent clients, or from AddressSanitizer under malformed and truncated requests.
+
+### What was not tested
+
+- Power loss on physical hardware.
+- Filesystems other than APFS and, under power loss, ext4.
+- Long-running production load. The longest continuous run is 90 seconds.
+
+The simulator is single-threaded and does not cover the HTTP layer or races between threads. [DESIGN.md](DESIGN.md) lists the invariants and the methodology, including how we checked that the simulator detects known faults.
+
+## Performance
+
+Throughput is governed by fsync latency and concurrency. Requests that arrive during one fsync are committed together by the next, so throughput rises with the number of clients while latency stays near one or two fsyncs.
+
+Enqueue over HTTP, one 3-byte job per request, each client waiting for its response. Apple M5 laptop, internal SSD, macOS, with `F_FULLFSYNC` taking about 4 ms:
+
+| Clients | Jobs/s | p50 | p99 | Max |
+|---:|---:|---:|---:|---:|
+| 1 | 234 | 4.1 ms | 5.8 ms | 8 ms |
+| 16 | 2,016 | 7.9 ms | 10.0 ms | 15 ms |
+| 64 | 8,108 | 7.9 ms | 9.9 ms | 15 ms |
+| 180 | 20,798 | 8.3 ms | 16.9 ms | 47 ms |
+
+The storage engine alone, one thread, 256-byte payloads:
+
+| Operation | Per fsync | Ops/s | p50 | p99 |
+|---|---:|---:|---:|---:|
+| enqueue | 1 | 250 | 4.0 ms | 4.9 ms |
+| enqueue | 16 | 3,783 | 4.0 ms | 7.6 ms |
+| enqueue | 256 | 58,307 | 4.0 ms | 5.1 ms |
+| lease, then ack | 1 | 124 | 8.0 ms | 10.1 ms |
+| lease, then ack | 16 | 1,989 | 8.0 ms | 10.0 ms |
+| lease, then ack | 256 | 30,208 | 7.9 ms | 10.0 ms |
+
+Each HTTP figure comes from a 4-second run with the clients on the same machine. We have no figures for server hardware. `durq bench --dir NEW_DIR --batch N` measures the storage engine on yours.
+
+## Limitations
+
+- **No replication.** Losing the disk loses the queue.
+- **No authentication or TLS.** durq binds to 127.0.0.1, and any local process can use it. Remote access needs a proxy that provides both.
+- **Unfinished jobs are held in memory:** roughly 1.1 GB for 1.1 million jobs of 256 bytes. Past a configurable limit, or when disk space runs low, new jobs are refused with 507 while existing jobs can still be completed.
+- **Compaction pauses requests** for about 0.1 seconds per million small jobs.
+- **Workers poll.** There is no blocking lease.
+- **Maturity.** durq has not been used in production. It is written in [Blood](https://github.com/anomalyco/blood), whose compiler is pre-alpha, and a compiler defect could invalidate any of the above.
+
+## HTTP API
+
+Request and response bodies are JSON. Payloads are base64, up to 1 MiB decoded. Defaults are in parentheses.
+
+| Request | Body | Success |
+|---|---|---|
+| `POST /queues/{q}/jobs` | `payload`, `run_at_ms` (now), `max_attempts` (5), `key` (none) | 201 `{"id"}`; 200 if the key's job exists |
+| `POST /queues/{q}/lease` | `max` (1, at most 64), `lease_ms` (30000) | 200 `{"jobs":[{"id","attempt","payload"}]}` |
+| `POST /jobs/{id}/ack` | `attempt` | 204 |
+| `POST /jobs/{id}/nack` | `attempt`, `retry_ms` (1 s, doubling to 10 min, with jitter) | 204 |
+| `POST /jobs/{id}/extend` | `attempt`, `by_ms` | 204 |
+| `POST /jobs/{id}/retry` | `attempts` (5) | 204; gives a dead job more attempts |
+| `DELETE /jobs/{id}` | | 204; the job must not be leased |
+| `GET /queues` | | 200, every queue with its counts |
+| `GET /queues/{q}/stats` | | 200 `{"ready","leased","dead","done"}` |
+| `GET /queues/{q}/dead?after=ID` | | 200, up to 64 dead jobs with larger ids |
+| `GET /healthz` | | 200 |
+| `GET /metrics` | | 200, Prometheus text format |
+
+### Responses and retries
+
+| Response | Meaning | Client action |
+|---|---|---|
+| 409 to ack, nack or extend | The lease is no longer valid: the job is finished, or was or will be given to another worker | Abandon the job |
+| 507 | No room for new jobs | Back off; existing jobs can still be completed |
+| 503 | The server is overloaded or stopping, possibly after a disk failure | Retry with backoff |
+| None | Indeterminate | Repeat the request. For an enqueue, use the same `key` |
+
+## Building and running
+
+durq needs Clang and Blood 0.0.29. It has been tested on macOS and Linux, on arm64.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.sh -o install-blood.sh
+sh install-blood.sh --version 0.0.29
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/bryanwoods/durq && cd durq
+blood build durq.main --release -o durq
+./durq serve --dir ./data --port 7070
+```
+
+`durq inspect --dir ./data` verifies a log's checksums without modifying it. [OPERATING.md](OPERATING.md) covers supervision, monitoring, sizing, backup and recovery.
+
+To repeat the tests:
+
+```sh
+blood test                          # unit, property and model checks
+./durq sim --seeds 100000           # the simulation above
+scripts/kill9.sh 1000               # SIGKILL under load
+scripts/powercut.sh 150             # VM power loss; needs Docker
+python3 scripts/hammer.py ./durq    # concurrent clients
+python3 scripts/hostile.py ./durq   # malformed and stalled requests
+python3 scripts/soak.py ./durq 90   # memory and disk growth
+```
+
+## Further reading
+
+- [DESIGN.md](DESIGN.md): log format, commit protocol, recovery, invariants
+- [BUGS.md](BUGS.md): defects found, with traces
+- [WRITEUP.md](WRITEUP.md): notes on the simulation work
+- [NOTES.md](NOTES.md): implementation notes and departures from the original specification
 
 MIT licensed.
