@@ -69,6 +69,8 @@ pub shareable service DiskCtl {
     fn changes() -> u64;
     /// Sets how many bytes of files fit.
     fn resize(capacity: u64);
+    /// How many files are open, not counting the lock.
+    fn handles() -> u64;
     /// Starts keeping events.
     fn record();
     /// Adds an event.
@@ -417,6 +419,13 @@ pub layer SimDisk(): Disk, DiskCtl {
         std.sync.Shared.with_mutex(disk) { mut d => d = i.clone() }
     }
     fn resize(capacity: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.capacity = capacity } }
+    fn handles() -> u64 {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            let n: u64 = 0
+            for o in d.open { if o is .Some(_) { n += 1 } }
+            n
+        }
+    }
     fn changes() -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.changes } }
     fn record() { std.sync.Shared.with_mutex(disk) { mut d => d.recording = true } }
     fn say(line: str) { std.sync.Shared.with_mutex(disk) { mut d => tell(mut d, line) } }

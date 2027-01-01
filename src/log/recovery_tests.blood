@@ -260,3 +260,39 @@ priv fn churn(size: u64) needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Rando
         if round % 2 == 1 { durq.DiskCtl.restart() }
     }
 }
+
+/// Otherwise a power loss would bring them back, and with them the room they take.
+test "files a crash left behind are removed for good" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        {
+            let q = durq.Queue.open("/q", small())?
+            defer q.abandon()
+            // New segment: create, write, sync, sync the directory. Snapshot: the same and a rename. Then
+            // the power goes before the first old file is removed.
+            durq.DiskCtl.cut_after(10, false)
+            assert (try q.compact()) is .Err(_)
+        }
+        durq.DiskCtl.crash(1)
+        assert segments()?.len() > 2
+        assert opens()? == .Ok(8)
+        assert segments()?.len() == 1
+        for seed in 0..32u64 {
+            let before = durq.DiskCtl.save()
+            durq.DiskCtl.crash(seed)
+            assert segments()?.len() == 1
+            durq.DiskCtl.restore(move before)
+        }
+    }
+}
+
+test "a segment numbered past any possible log refuses to open" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        let first = durq.core.MAX_COUNT + 1
+        let f = durq.Disk.open_append("/q/${durq.log.segment_name(first)}")?
+        durq.Disk.append(f, durq.log.segment_head(first))?
+        durq.Disk.close(f)
+        assert opens()? == .Err(durq.log.Corrupt { file: durq.log.segment_name(first), why: "no log is this long" })
+    }
+}

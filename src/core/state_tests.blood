@@ -10,6 +10,7 @@ test "backoff doubles from 1 s to a 10 min cap with at most 20% jitter" {
             let d = durq.core.backoff_ns(a, r)
             assert d >= base && d <= base + base / 5
         }
+        assert durq.core.backoff_ns(a, base / 5) == base + base / 5 && durq.core.backoff_ns(a, base / 5 + 1) == base
     }
     assert durq.core.after(std.i64.MAX - 5, 100) == std.i64.MAX
     assert durq.core.after(-50, 20) == -30
@@ -114,4 +115,25 @@ test "attempts granted to a dead job stay within range" {
         let ok = try { m.revive(id, more, now, mut log)?; true } catch { durq.core.Reject.BadAttempts => false, _ => ? }
         assert ok == good
     }
+}
+
+test "names, keys and payloads may be as long as the limits and no longer" {
+    let (most_q, most_k, most_p) = (durq.core.MAX_QUEUE_NAME, durq.core.MAX_KEY, durq.core.MAX_PAYLOAD)
+    for (q, k, p, good) in [(most_q, most_k, most_p, true), (most_q + 1, 1, 1, false), (1, most_k + 1, 1, false), (1, 1, most_p + 1, false)] {
+        let m = durq.core.Machine.new()
+        let log: Vec<durq.core.Record> = []
+        let out = try { let _ = m.enqueue_once(std.text.repeat("q", q), std.text.repeat("k", k), [0u8 for _ in 0..p], 0, 1, mut log)?; true }
+            catch { durq.core.Reject.TooLarge => false, _ => ? }
+        assert out == good
+    }
+}
+
+test "equal states have equal snapshots, whatever order they were built in" {
+    let (a, b) = (durq.core.State.new(), durq.core.State.new())
+    for i in 1..=5u64 { a.adopt(job(i, .Ready, 0, 3))?; b.adopt(job(6 - i, .Ready, 0, 3))? }
+    a.next_id = 6
+    b.next_id = 6
+    for q in ["x", "y"] { a.set_done(q, 2) }
+    for q in ["y", "x"] { b.set_done(q, 2) }
+    assert durq.log.encode_snapshot(a, 9) == durq.log.encode_snapshot(b, 9)
 }

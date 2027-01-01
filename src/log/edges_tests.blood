@@ -54,6 +54,7 @@ test "a snapshot is accepted up to its limits and no further" {
 }
 
 test "a frame may be as long as the longest record and no longer" {
+    assert durq.log.MAX_FRAME == 1050000
     for (len, good) in [(durq.log.MAX_FRAME - 1, true), (durq.log.MAX_FRAME, false)] {
         let out: Vec<u8> = [3u8]
         let at = durq.log.begin(mut out, 7)

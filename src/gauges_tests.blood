@@ -63,7 +63,7 @@ test "a slow commit goes in the bucket for its time" {
 
 /// Every reading of the monotonic clock is `step` after the one before.
 priv layer SlowClock(step: u64): durq.Clock {
-    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(7u64)
     fn wall_now() -> i64 { 0 }
     fn mono_now() -> u64 { n.fetch_add(step, .SeqCst) }
     fn sleep(_ns: u64) {}
@@ -82,6 +82,113 @@ test "a segment is rolled only when the next batch would not fit" {
             assert used < first + 10
             assert !full(q, 1000 - used - record)?
             assert durq.log.survey(durq.Disk.list("/q")?).0.len() == files
+        }
+    }
+}
+
+/// "Room on the disk" in DESIGN.md, added up by hand. `spec/Space.tla` checks that the sum is enough.
+test "the room a queue asks for is the sum the design gives" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config { segment_bytes: 300, compact_min_bytes: 100000, reserve_bytes: 1000 })?
+        defer q.abandon()
+        // Nothing here: 500 bytes of log less its 16 byte header, a tail of 300, four markers of 25 bytes.
+        assert durq.log.MARK == 25 && durq.log.SEGMENT_HEAD == 16
+        assert q.space_needed() == 484 + 300 + 100 + 1000
+        for _ in 0..2u64 { assert !full(q, 100)? }
+        // Two jobs of 165 bytes, each in a segment of its own. No snapshot yet, so the next one counts twice.
+        let g = q.gauges()
+        assert g.live_bytes == 330 && g.wal_bytes == on_disk()?.0 && g.wal_bytes < 830
+        assert q.space_needed() == (830 - g.wal_bytes) + 330 + 330 + 165 + 330 + 100 + 1000
+        q.compact()?
+        // The snapshot there now counts for what it takes, and the log is a bare header.
+        let snap = on_disk()?.1
+        assert snap > 0 && snap < 330
+        assert q.space_needed() == (830 - 16) + 330 + (330 - snap) + 165 + 330 + 100 + 1000
+        for l in q.lease("q", 2, 1000000000)? { q.ack(l.token)? }
+        // With the jobs gone the old snapshot still has to be copied, but is never more than the tail.
+        let g = q.gauges()
+        assert g.live_bytes == 0 && g.wal_bytes < 500
+        let (tail, seg) = (g.wal_bytes, std.num.max(g.wal_bytes, 300))
+        assert q.space_needed() == (500 - tail) + std.num.max(seg, snap) + 100 + 1000
+    }
+}
+
+test "a queue with room to spare does not compact early" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config { compact_min_bytes: 5000, reserve_bytes: 100 })?
+        defer q.abandon()
+        for _ in 0..40u64 { let l = q.lease("q", 1, 1000000000)?; if l.len() > 0 { q.ack(l[0].token)? } else { assert !full(q, 1)? } }
+        // Far more log than live data, but not over the limit.
+        assert q.gauges().wal_bytes > 1000 && q.gauges().compactions == 0
+    }
+}
+
+test "a key counts toward a job's size, and a reopened queue counts its log again" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        {
+            let q = durq.Queue.open("/q", durq.Config { segment_bytes: 200 })?
+            defer q.abandon()
+            for i in 0..4u64 { let _ = q.enqueue("q", [1u8, 2], durq.EnqueueOpts { dedupe_key: .Some("key-$i") })? }
+            assert q.gauges().live_bytes == 4 * (64 + 1 + 5 + 2)
+        }
+        let q = durq.Queue.open("/q", durq.Config { segment_bytes: 200 })?
+        defer q.abandon()
+        assert q.gauges().live_bytes == 288 && q.gauges().wal_bytes == on_disk()?.0
+    }
+}
+
+test "files are closed once they are no longer written" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        {
+            let q = durq.Queue.open("/q", durq.Config { segment_bytes: 150 })?
+            defer q.abandon()
+            for _ in 0..5u64 { assert !full(q, 50)? }
+            q.compact()?
+            assert !full(q, 50)?
+            assert durq.DiskCtl.handles() == 1
+        }
+        assert durq.DiskCtl.handles() == 0
+        let q = durq.Queue.open("/q", durq.Config {})?
+        assert durq.DiskCtl.handles() == 1
+        q.close()?
+        assert durq.DiskCtl.handles() == 0
+    }
+}
+
+test "a tick makes the leases it ends durable" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config {})?
+        defer q.abandon()
+        assert !full(q, 1)?
+        let _ = q.lease("q", 1, 1000)?
+        let before = q.gauges()
+        durq.Clock.sleep(2000)
+        q.tick()?
+        let g = q.gauges()
+        assert g.commits == before.commits + 1 && g.records == before.records + 1 && g.wal_bytes == on_disk()?.0
+        q.tick()?
+        assert q.gauges().commits == g.commits
+    }
+}
+
+/// Counts the sleeps, and how long they were.
+priv shareable service Naps { fn taken() -> (u64, u64); }
+priv layer NapClock(): durq.Clock, Naps {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let t: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn wall_now() -> i64 { 0 }
+    fn mono_now() -> u64 { t.load(.SeqCst) }
+    fn sleep(ns: u64) { let _ = n.fetch_add(1, .SeqCst); let _ = t.fetch_add(ns, .SeqCst) }
+    fn taken() -> (u64, u64) { (n.load(.SeqCst), t.load(.SeqCst)) }
+}
+
+test "a leader holds the batch open for its time, in eight steps, unless it is full" {
+    for (batch_ns, batch_records, naps, slept) in [(0u64, 256u64, 0u64, 0u64), (800, 256, 8, 800), (4, 256, 4, 4), (1, 256, 1, 1), (800, 1, 0, 0), (800, 2, 8, 800)] {
+        provide { durq.SimDisk(), NapClock() } {
+            let q = durq.Queue.open("/q", durq.Config { batch_ns, batch_records })?
+            defer q.abandon()
+            assert !full(q, 1)?
+            assert Naps.taken() == (naps, slept)
         }
     }
 }
