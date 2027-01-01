@@ -12,7 +12,7 @@ The simulator found one real bug in the queue. An agent wrote the faulty code.
 
 Recovery forgives a bad record only at the very end of the log, where it is probably a write the crash cut short. If the crash came while a new log file was being created, recovery deleted that empty file and then treated the one before it as the end. That file had been finished and synced, so a bad record in it meant real damage, and recovery quietly threw away acknowledged jobs instead of refusing to open.
 
-It needs a crash within a few disk operations of a file being created, and then damage in exactly the file before it. The first 12 short runs missed it. Longer runs hit it in 3 of 300 seeds, and it shrinks from 1,000 steps to 6:
+It needs a crash within a few disk operations of a file being created, and then damage in exactly the file before it. The first 12 short runs missed it. Longer runs hit it in at least 3 of 300 seeds, and it shrinks from 1,000 steps to 6:
 
 ```
 493: enqueue on q1, 1153 bytes
