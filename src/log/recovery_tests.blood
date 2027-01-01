@@ -161,3 +161,36 @@ test "after a failed fsync every call is refused and nothing more is written" {
         assert durq.DiskCtl.changes() == writes
     }
 }
+
+/// BUGS.md #4. Fills the disk until jobs are refused, then works through the same jobs over and over,
+/// with restarts. Nothing may be refused, and the log must not grow until the disk is full.
+test "a full queue can be worked on forever without filling the disk" {
+    for size in [1u64, 90, 900] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            durq.DiskCtl.resize(60000)
+            churn(size)?
+        }
+    }
+}
+
+priv fn tiny() -> durq.Config { durq.Config { segment_bytes: 3000, compact_min_bytes: 1000000, reserve_bytes: 500 } }
+
+priv fn churn(size: u64) needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random } fails {
+    durq.IoError, durq.log.Corrupt, durq.core.Reject, durq.QueueFailed } {
+    let added: u64 = 0
+    for round in 0..40u64 {
+        let q = durq.Queue.open("/q", tiny())?
+        defer q.abandon()
+        loop {
+            let full = try { let _ = q.enqueue("a", std.bytes.of_str(std.text.repeat("x", size)), durq.EnqueueOpts { max_attempts: 1000000 })?; false }
+                catch { durq.core.Reject.Full => true, _ => ? }
+            if full { break }
+            added += 1
+        }
+        assert added > 5
+        for _ in 0..40u64 {
+            for l in q.lease("a", 64, 1000000000000)? { q.nack(l.token, .Some(0))? }
+        }
+        if round % 2 == 1 { durq.DiskCtl.restart() }
+    }
+}

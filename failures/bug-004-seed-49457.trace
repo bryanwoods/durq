@@ -1,0 +1,300 @@
+replay: durq sim --replay sim1:49457:none:1041,1056-1057,1353-1358,1373,1375-1376,1385,1387-1388,1393-1394,1397-1399,1405-1407,1409-1410,1447-1450,1453-1454,1459-1460,1463-1464,1468-1470,1477-1484,1489-1490,1492-1494,1497-1498,1519,1523-1524,1541-1544,1678-1679,1684-1685,1688-1689,1699,1706-1709,1715-1718,1720,1731,1734-1735,1737,1739-1740,1750-1753,1757-1758,1761-1763,1776-1777,1790,1794-1795,1799-1800,1802-1803,1816-1817,1824,1826-1827,1829,1832,1846,1849-1851,1859-1860,1866-1869,1880-1881,1884-1885,1894,1899,1901,1911,1914-1915,1918-1919,1928-1929,1932-1933,1938,1940,1945-1947,1950-1952,1955-1956,1963,1965,1968-1974,1979-1981,1983-1985,2061-2063,2066-2067,2072-2073,2078
+broke:  I1, cannot reopen: append file 8: the disk is full
+shrunk: 10000 steps to 166 in 812 runs
+
+steps
+  1041: enqueue on q0, 28 bytes, due in 0 s, 1 attempts
+  1056: commit
+  1057: enqueue on q0, 23 bytes, due in 0 s, 3 attempts
+  1353: commit
+  1354: enqueue on q1, 32 bytes, due in 4 s, 2 attempts
+  1355: commit
+  1356: enqueue on q1, 22 bytes, due in 1 s, 3 attempts
+  1357: worker 1 leases up to 1 from q0 for 7 s
+  1358: worker 2 acks
+  1373: enqueue on q0, 38 bytes, due in 0 s, 2 attempts
+  1375: commit
+  1376: enqueue on q1, 30 bytes, due in 1 s, 2 attempts, key k3
+  1385: enqueue on q1, 31 bytes, due in 0 s, 3 attempts
+  1387: commit
+  1388: enqueue on q1, 38 bytes, due in 0 s, 3 attempts
+  1393: commit
+  1394: enqueue on q1, 2 bytes, due in 0 s, 1 attempts
+  1397: enqueue on q1, 37 bytes, due in 0 s, 1 attempts
+  1398: commit
+  1399: 2 s pass
+  1405: enqueue on q1, 5 bytes, due in 0 s, 2 attempts
+  1406: commit
+  1407: worker 0 leases up to 3 from q1 for 6 s
+  1409: commit
+  1410: worker 0 leases up to 2 from q1 for 5 s
+  1447: commit
+  1448: enqueue on q1, 7 bytes, due in 2 s, 1 attempts
+  1449: enqueue on q1, 32 bytes, due in 0 s, 2 attempts
+  1450: 2 s pass
+  1453: worker 2 leases up to 3 from q1 for 4 s
+  1454: commit
+  1459: worker 2 acks
+  1460: worker 2 acks
+  1463: commit
+  1464: enqueue on q1, 13 bytes, due in 0 s, 4 attempts
+  1468: enqueue on q1, 1 bytes, due in 0 s, 3 attempts, key k6
+  1469: enqueue on q0, 39 bytes, due in 0 s, 1 attempts
+  1470: enqueue on q0, 14 bytes, due in 2 s, 3 attempts, key k3
+  1477: enqueue on q0, 14 bytes, due in 0 s, 4 attempts
+  1478: worker 2 acks
+  1479: commit
+  1480: worker 2 leases up to 1 from q0 for 6 s
+  1481: commit
+  1482: worker 1 leases up to 3 from q0 for 3 s
+  1483: commit
+  1484: worker 2 acks
+  1489: commit
+  1490: enqueue on q1, 1 bytes, due in 0 s, 2 attempts
+  1492: enqueue on q1, 4 bytes, due in 0 s, 4 attempts
+  1493: enqueue on q1, 35 bytes, due in 5 s, 2 attempts, key k3
+  1494: enqueue on q1, 33 bytes, due in 3 s, 1 attempts
+  1497: worker 1 acks
+  1498: commit
+  1519: worker 1 leases up to 2 from q1 for 1 s
+  1523: commit
+  1524: worker 1 acks
+  1541: commit
+  1542: enqueue on q0, 21 bytes, due in 0 s, 4 attempts
+  1543: worker 2 leases up to 1 from q1 for 2 s
+  1544: worker 2 leases up to 3 from q0 for 8 s
+  1678: enqueue on q1, 39 bytes, due in 0 s, 2 attempts
+  1679: commit
+  1684: worker 1 extends by 3 s
+  1685: worker 2 acks
+  1688: commit
+  1689: enqueue on q1, 20 bytes, due in 2 s, 3 attempts
+  1699: enqueue on q1, 22 bytes, due in 3 s, 2 attempts, key k2
+  1706: commit
+  1707: worker 0 acks
+  1708: 2 s pass
+  1709: a job is deleted
+  1715: commit
+  1716: worker 0 acks
+  1717: 1 s pass
+  1718: the wall clock jumps 30 s
+  1720: worker 1 acks
+  1731: 2 s pass
+  1734: commit
+  1735: a dead job gets 3 more attempts
+  1737: commit
+  1739: enqueue on q1, 23 bytes, due in 0 s, 1 attempts
+  1740: a job is deleted
+  1750: the wall clock jumps -14 s
+  1751: commit
+  1752: enqueue on q0, 24 bytes, due in 0 s, 1 attempts
+  1753: worker 2 acks
+  1757: the free disk space changes
+  1758: a dead job gets 3 more attempts
+  1761: commit
+  1762: 1 s pass
+  1763: a job is deleted
+  1776: commit
+  1777: worker 0 leases up to 4 from q1 for 1 s
+  1790: 2 s pass
+  1794: commit
+  1795: worker 0 leases up to 1 from q1 for 2 s
+  1799: commit
+  1800: worker 0 leases up to 4 from q1 for 7 s
+  1802: commit
+  1803: 2 s pass
+  1816: worker 0 leases up to 4 from q1 for 7 s
+  1817: commit
+  1824: worker 2 leases up to 1 from q0 for 6 s
+  1826: commit
+  1827: 1 s pass
+  1829: worker 0 acks
+  1832: 2 s pass
+  1846: 1 s pass
+  1849: commit
+  1850: worker 1 leases up to 2 from q1 for 3 s
+  1851: 2 s pass
+  1859: commit
+  1860: worker 2 acks
+  1866: 2 s pass
+  1867: 1 s pass
+  1868: commit
+  1869: worker 0 acks
+  1880: commit
+  1881: worker 1 leases up to 2 from q1 for 3 s
+  1884: commit
+  1885: worker 2 acks
+  1894: worker 1 acks
+  1899: commit
+  1901: a dead job gets 2 more attempts
+  1911: worker 0 leases up to 2 from q0 for 6 s
+  1914: worker 2 leases up to 3 from q1 for 4 s
+  1915: commit
+  1918: worker 1 leases up to 4 from q0 for 5 s
+  1919: commit
+  1928: worker 2 acks
+  1929: commit
+  1932: 1 s pass
+  1933: worker 0 acks
+  1938: commit
+  1940: the disk will fail: Fault.Append
+  1945: worker 2 acks
+  1946: commit
+      the queue failed: append file 2: injected: no space
+  1947: the free disk space changes
+  1950: commit
+  1951: commit
+      recovered up to record 107 (acknowledged 107, issued 108)
+  1952: worker 2 leases up to 3 from q1 for 5 s
+  1955: commit
+  1956: worker 2 acks
+  1963: 1 s pass
+  1965: 1 s pass
+  1968: commit
+  1969: worker 2 leases up to 3 from q1 for 7 s
+  1970: worker 2 acks
+  1971: commit
+  1972: worker 2 acks
+  1973: commit
+  1974: worker 2 acks
+  1979: commit
+  1980: worker 0 leases up to 2 from q1 for 2 s
+  1981: 1 s pass
+  1983: commit
+  1984: worker 1 leases up to 3 from q0 for 2 s
+  1985: commit
+  2061: 1 s pass
+  2062: worker 3 acks
+  2063: commit
+  2066: worker 1 acks
+  2067: commit
+  2072: a dead job gets 1 more attempts
+  2073: commit
+  2078: power loss
+  VIOLATION I1: cannot reopen: append file 8: the disk is full
+
+disk
+  wal-00000000000000000001.seg: 64 records from 1, 3231 bytes, ok
+    1  enqueue job 1 on alpha, 28 bytes, run_at 1700000000000000000, max_attempts 1
+    2  enqueue job 2 on alpha, 23 bytes, run_at 1700000000000000000, max_attempts 3
+    3  enqueue job 3 on beta, 32 bytes, run_at 1700000004000000000, max_attempts 2
+    4  enqueue job 4 on beta, 22 bytes, run_at 1700000001000000000, max_attempts 3
+    5  lease   job 1 attempt 1
+    6  ack     job 1 attempt 1
+    7  enqueue job 5 on alpha, 38 bytes, run_at 1700000000000000000, max_attempts 2
+    8  enqueue job 6 on beta, 30 bytes, run_at 1700000001000000000, max_attempts 2, key k3
+    9  enqueue job 7 on beta, 31 bytes, run_at 1700000000000000000, max_attempts 3
+    10  enqueue job 8 on beta, 38 bytes, run_at 1700000000000000000, max_attempts 3
+    11  enqueue job 9 on beta, 2 bytes, run_at 1700000000000000000, max_attempts 1
+    12  enqueue job 10 on beta, 37 bytes, run_at 1700000000000000000, max_attempts 1
+    13  enqueue job 11 on beta, 5 bytes, run_at 1700000002000000000, max_attempts 2
+    14  lease   job 7 attempt 1
+    15  lease   job 8 attempt 1
+    16  lease   job 9 attempt 1
+    17  lease   job 10 attempt 1
+    18  lease   job 4 attempt 1
+    19  enqueue job 12 on beta, 7 bytes, run_at 1700000004000000000, max_attempts 1
+    20  enqueue job 13 on beta, 32 bytes, run_at 1700000002000000000, max_attempts 2
+    21  lease   job 6 attempt 1
+    22  lease   job 11 attempt 1
+    23  lease   job 13 attempt 1
+    24  ack     job 13 attempt 1
+    25  ack     job 11 attempt 1
+    26  enqueue job 14 on beta, 13 bytes, run_at 1700000004000000000, max_attempts 4
+    27  enqueue job 15 on beta, 1 bytes, run_at 1700000004000000000, max_attempts 3, key k6
+    28  enqueue job 16 on alpha, 39 bytes, run_at 1700000004000000000, max_attempts 1
+    29  enqueue job 17 on alpha, 14 bytes, run_at 1700000006000000000, max_attempts 3, key k3
+    30  enqueue job 18 on alpha, 14 bytes, run_at 1700000004000000000, max_attempts 4
+    31  ack     job 6 attempt 1
+    32  lease   job 2 attempt 1
+    33  lease   job 5 attempt 1
+    34  lease   job 16 attempt 1
+    35  lease   job 18 attempt 1
+    36  ack     job 2 attempt 1
+    37  enqueue job 19 on beta, 1 bytes, run_at 1700000004000000000, max_attempts 2
+    38  enqueue job 20 on beta, 4 bytes, run_at 1700000004000000000, max_attempts 4
+    39  enqueue job 21 on beta, 35 bytes, run_at 1700000009000000000, max_attempts 2, key k3
+    40  enqueue job 22 on beta, 33 bytes, run_at 1700000007000000000, max_attempts 1
+    41  ack     job 18 attempt 1
+    42  lease   job 3 attempt 1
+    43  lease   job 12 attempt 1
+    44  ack     job 12 attempt 1
+    45  enqueue job 23 on alpha, 21 bytes, run_at 1700000004000000000, max_attempts 4
+    46  lease   job 14 attempt 1
+    47  lease   job 23 attempt 1
+    48  enqueue job 24 on beta, 39 bytes, run_at 1700000004000000000, max_attempts 2
+    49  ack     job 23 attempt 1
+    50  enqueue job 25 on beta, 20 bytes, run_at 1700000006000000000, max_attempts 3
+    51  enqueue job 26 on beta, 22 bytes, run_at 1700000007000000000, max_attempts 2, key k2
+    52  ack     job 4 attempt 1
+    53  nack    job 14 attempt 1, run_at 1700000007036607202
+    54  drop    job 17
+    55  ack     job 10 attempt 1
+    56  nack    job 5 attempt 1, run_at 1700000038088844996
+    57  dead    job 16 attempt 1
+    58  ack     job 3 attempt 1
+    59  nack    job 7 attempt 1, run_at 1700000040183980582
+    60  nack    job 8 attempt 1, run_at 1700000040094812961
+    61  dead    job 9 attempt 1
+    62  revive  job 16 for 3 more attempts, run_at 1700000039000000000
+    63  enqueue job 27 on beta, 23 bytes, run_at 1700000039000000000, max_attempts 1
+    64  drop    job 24
+  wal-00000000000000000065.seg: 58 records from 65, 2099 bytes, ok
+    65  enqueue job 28 on alpha, 24 bytes, run_at 1700000025000000000, max_attempts 1
+    66  revive  job 9 for 3 more attempts, run_at 1700000025000000000
+    67  drop    job 22
+    68  lease   job 15 attempt 1
+    69  lease   job 19 attempt 1
+    70  lease   job 20 attempt 1
+    71  lease   job 25 attempt 1
+    72  nack    job 15 attempt 1, run_at 1700000029133236676
+    73  nack    job 19 attempt 1, run_at 1700000029138092599
+    74  nack    job 20 attempt 1, run_at 1700000029131073602
+    75  nack    job 25 attempt 1, run_at 1700000029087462501
+    76  lease   job 26 attempt 1
+    77  lease   job 14 attempt 2
+    78  lease   job 21 attempt 1
+    79  lease   job 9 attempt 2
+    80  nack    job 26 attempt 1, run_at 1700000031197415246
+    81  lease   job 25 attempt 2
+    82  lease   job 20 attempt 2
+    83  lease   job 15 attempt 2
+    84  lease   job 19 attempt 2
+    85  lease   job 28 attempt 1
+    86  ack     job 19 attempt 2
+    87  lease   job 26 attempt 2
+    88  nack    job 9 attempt 2, run_at 1700000038367250266
+    89  nack    job 14 attempt 2, run_at 1700000038380450920
+    90  nack    job 21 attempt 1, run_at 1700000037062796946
+    91  dead    job 28 attempt 1
+    92  nack    job 15 attempt 2, run_at 1700000041047054204
+    93  nack    job 20 attempt 2, run_at 1700000041106638199
+    94  nack    job 25 attempt 2, run_at 1700000041089737366
+    95  dead    job 26 attempt 2
+    96  lease   job 21 attempt 2
+    97  lease   job 9 attempt 3
+    98  ack     job 21 attempt 2
+    99  revive  job 28 for 2 more attempts, run_at 1700000039000000000
+    100  lease   job 5 attempt 2
+    101  lease   job 16 attempt 2
+    102  lease   job 14 attempt 3
+    103  lease   job 27 attempt 1
+    104  lease   job 28 attempt 2
+    105  ack     job 27 attempt 1
+    106  ack     job 16 attempt 2
+    107  lease   job 9 attempt 4
+    108  lease   job 14 attempt 4
+    109  ack     job 14 attempt 4
+    110  lease   job 8 attempt 2
+    111  lease   job 7 attempt 2
+    112  lease   job 15 attempt 3
+    113  ack     job 9 attempt 4
+    114  ack     job 15 attempt 3
+    115  ack     job 8 attempt 2
+    116  lease   job 25 attempt 3
+    117  lease   job 20 attempt 3
+    118  lease   job 28 attempt 3
+    119  nack    job 20 attempt 3, run_at 1700000048666488267
+    120  dead    job 25 attempt 3
+    121  ack     job 28 attempt 3
+    122  revive  job 25 for 1 more attempts, run_at 1700000044000000000

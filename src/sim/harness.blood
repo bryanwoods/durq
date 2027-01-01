@@ -8,7 +8,7 @@ priv const SECOND: u64 = 1000000000
 /// How often every job is compared, rather than only the ones an action touched.
 priv const FULL_CHECK: u64 = 64
 /// What the queue must keep free on a disk that can fill.
-priv const RESERVE: u64 = 2000
+priv const RESERVE: u64 = 500
 
 @derive(Eq)
 pub struct Violation { pub id: str, pub why: str, pub step: u64 }

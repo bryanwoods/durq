@@ -69,6 +69,7 @@ priv struct Mem {
     priv m: durq.core.Machine,
     priv batch: Vec<u8>,
     priv batch_records: u64,
+    priv snap_bytes: u64,
     /// The LSN the next record gets.
     priv next_lsn: u64,
     /// Every record before this is durable.
@@ -93,10 +94,10 @@ pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { Io
     let lock = Disk.lock("$dir/LOCK")?
     errdefer Disk.close(lock)
     let r = durq.log.recover(dir, cfg.canary)?
-    let durq.log.Recovered { state, next_lsn, tail, tail_len, wal_bytes } = move r
+    let durq.log.Recovered { state, next_lsn, tail, tail_len, wal_bytes, snap_bytes } = move r
     Queue {
         mem: std.sync.Mutex.new(Mem {
-            m: durq.core.Machine { state, canary: cfg.canary }, batch: [], batch_records: 0,
+            m: durq.core.Machine { state, canary: cfg.canary }, batch: [], batch_records: 0, snap_bytes,
             next_lsn, durable: next_lsn, failed: .None, leading: false, waiters: Vec.new_linear<Waiter>(),
             free: Disk.free(dir) ?? std.u64.MAX, tail_len,
             g: Gauges {
@@ -105,7 +106,7 @@ pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { Io
             },
         }),
         io: std.sync.Mutex.new(durq.log.Writer {
-            dir: dir.clone(), lock, tail, tail_len, wal_bytes, segment_bytes: cfg.segment_bytes, canary: cfg.canary,
+            dir: dir.clone(), lock, tail, tail_len, wal_bytes, snap_bytes, segment_bytes: cfg.segment_bytes, canary: cfg.canary,
         }),
         cfg,
     }
@@ -137,16 +138,36 @@ priv fn stage(mut s: Mem, log: Vec<durq.core.Record>) -> u64 {
     s.next_lsn
 }
 
-/// Whether `more` bytes of new job would leave too little room. What must still fit afterwards: the
-/// open batch, a fresh copy of the tail segment (recovery makes one), and a snapshot of every live job.
+/// Whether `more` bytes of new job would leave too little room to finish the jobs already here.
 priv fn too_full(s: Mem, cfg: Config, more: u64) -> bool {
     if s.m.state.live_bytes + more > cfg.max_live_bytes { return true }
     if cfg.canary is .NoDiskReserve { return false }
     s.free < needed(s, cfg, more)
 }
 
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// How long the log may get before a queue that is short of space compacts it.
+priv fn tight_log(s: Mem, cfg: Config) -> u64 { s.m.state.live_bytes + cfg.reserve_bytes / 2 }
+
+/// The free space that lets every job here be leased, retried and finished without adding new ones,
+/// however long that takes. Those steps are never refused and each one grows the log, so this counts
+/// everything the disk must hold at the worst moment. See "Room on the disk" in DESIGN.md.
 priv fn needed(s: Mem, cfg: Config, more: u64) -> u64 {
-    s.tail_len + s.m.state.live_bytes + 3 * (s.batch.len() + more + durq.log.MARK) + cfg.reserve_bytes
+    let live = s.m.state.live_bytes + more
+    let log = tight_log(s, cfg) + more
+    // The log until the next compaction.
+    less(log, s.g.wal_bytes)
+        // That compaction's snapshot, written while the old one is still there.
+        + live
+        // The old one may be smaller than the next, which stays.
+        + less(live, s.snap_bytes)
+        // One batch may overshoot: every lease can run out at once, at under half a job's size each.
+        + live / 2
+        // Recovery copies the last segment.
+        + std.num.max(s.tail_len, std.num.min(cfg.segment_bytes, log))
+        + 4 * (s.batch.len() + more + durq.log.MARK)
+        + cfg.reserve_bytes
 }
 
 /// Free disk space below which new jobs are refused.
@@ -285,10 +306,11 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
     let work: Option<Work> = q.mem.with { mut s =>
         if s.failed is .Some(_) { .None } else {
             let limit = std.num.max(q.cfg.compact_min_bytes, s.m.state.live_bytes * q.cfg.compact_ratio)
-            // With the disk filling up, compact as soon as it would win back a useful amount.
-            let tight = too_full(s, q.cfg, 0) && w.wal_bytes > s.m.state.live_bytes * 2 + q.cfg.compact_min_bytes / 4
+            // `needed` counts on a compaction at this size whenever space is short.
+            let tight = !(q.cfg.canary is .NoDiskReserve) && s.free < needed(s, q.cfg, 0)
+                && w.wal_bytes + s.batch.len() + durq.log.MARK > tight_log(s, q.cfg)
             // A compaction that runs out of space would fail the queue, so never start one that may not fit.
-            let fits = q.cfg.canary is .NoDiskReserve || s.free >= s.m.state.live_bytes + 2 * s.batch.len() + 4096
+            let fits = q.cfg.canary is .NoDiskReserve || s.free >= s.m.state.live_bytes + 2 * s.batch.len() + std.num.min(4096, q.cfg.reserve_bytes / 4)
             let due = fits && (force || tight || w.wal_bytes + s.batch.len() > limit)
             // Taken under the same lock as the batch, so it covers exactly the records before `next`.
             let snapshot: Option<Vec<u8>> = if due { .Some(durq.log.encode_snapshot(s.m.state, s.next_lsn)) } else { .None }
@@ -306,7 +328,7 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
             q.mem.with { mut s => s.g.compactions += 1 }
         }
         let free = Disk.free(w.dir) ?? std.u64.MAX
-        q.mem.with { mut s => s.free = free; s.tail_len = w.tail_len; s.g.wal_bytes = w.wal_bytes }
+        q.mem.with { mut s => s.free = free; s.tail_len = w.tail_len; s.snap_bytes = w.snap_bytes; s.g.wal_bytes = w.wal_bytes }
     } catch {
         e => {
             q.mem.with { mut s => s.failed = .Some("$e") }

@@ -10,7 +10,15 @@ If a write or fsync fails, the queue is `Failed`. It refuses every call, and wri
 
 ## Room on the disk
 
-Filling the disk would fail the queue and leave recovery no space to work in. So a new job is refused unless the disk would still hold a copy of the newest segment, a snapshot of every live job, and a reserve. Leasing and finishing are never refused, so a full queue can drain. A compaction never starts unless it fits.
+Filling the disk would fail the queue and leave recovery no space to work in. So a new job is refused unless every job already here could still be leased, retried and finished, however long that takes. Those steps are never refused, and each one grows the log. The room kept free covers, all at once:
+
+- the log's growth until the next compaction, which comes early when space is short
+- that compaction's snapshot, next to the old one
+- one oversized batch, as when every lease runs out together
+- recovery's copy of the last segment
+- a fixed reserve
+
+It adds up to about 3.5 times the live data just after a compaction. A compaction never starts unless it fits.
 
 ## Keys
 

@@ -41,6 +41,18 @@ Every batch now starts with a marker. A crash could keep the marker and lose the
 
 **Fix:** recovery also trims a marker that has no records after it (`bare` in `src/log/recovery.blood`).
 
+## 4. Working through a full queue could fill the disk
+
+- **Date:** 2027-01-01
+- **Token:** seed 49457, replays as is on commit `b9e3d8e`; the full token is in the trace
+- **Invariant:** I1 (the queue could not reopen), and through it I9
+- **Trace:** 10,000 steps shrunk to 166: [failures/bug-004-seed-49457.trace](failures/bug-004-seed-49457.trace)
+- **Written by:** agent
+
+When space runs low, new jobs are refused but leases, retries and acks are not, and each adds to the log. The log was allowed to grow by twice the size of the live jobs before it was compacted, and the room kept free did not count that growth. It took 49,457 seeds to show, because the simulated disks were given too much slack.
+
+**Fix:** the room kept free now counts everything the disk must hold at the worst moment (`needed` in `src/queue.blood`). The simulator's disks are now sized to within a byte of that; the old code then fails on seed 0. Regression test: "a full queue can be worked on forever without filling the disk".
+
 # Found other ways
 
 The simulator missed these because of what it did not model: it is single-threaded, had no disk that could fill, never damaged the newest segment, and does not include the HTTP server.

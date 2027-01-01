@@ -19,6 +19,8 @@ pub struct Recovered {
     pub tail_len: u64,
     /// Bytes across all segments still needed.
     pub wal_bytes: u64,
+    /// Size of the snapshot it starts from, or 0.
+    pub snap_bytes: u64,
 }
 
 /// First LSNs of every segment and LSNs of every snapshot in `names`, ascending.
@@ -54,11 +56,12 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
     // replaced are gone, the gap in LSNs below is an error.
     let state = durq.core.State.new()
     let base: u64 = 1
+    let snap_bytes: u64 = 0
     for i in 0..snapshots.len() {
         let lsn = snapshots[snapshots.len() - 1 - i]
         let bytes = durq.Disk.read_all("$dir/${snapshot_name(lsn)}")?
         let got: Result<durq.core.State, Torn> = try decode_snapshot(bytes, lsn)
-        if move got is .Ok(s) { state = move s; base = lsn; break }
+        if move got is .Ok(s) { state = move s; base = lsn; snap_bytes = bytes.len(); break }
     }
 
     // A last segment with no complete header was being created when the crash hit. Its header is
@@ -162,7 +165,7 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
     for i in 0..start { durq.Disk.remove("$dir/${segment_name(segments[i])}")?; stale = true }
     for s in snapshots { if s != base { durq.Disk.remove("$dir/${snapshot_name(s)}")?; stale = true } }
     if stale { durq.Disk.sync_dir(dir)? }
-    Recovered { state, next_lsn: lsn, tail, tail_len: good, wal_bytes }
+    Recovered { state, next_lsn: lsn, tail, tail_len: good, wal_bytes, snap_bytes }
 }
 
 /// Writes the valid part of the last segment to a new file and swaps it in, rather than truncating in

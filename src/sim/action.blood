@@ -127,7 +127,7 @@ pub fn action(seed: u64, c: Climate, i: u64) -> Action {
         40 => .Revive { pick: r.next(), attempts: (1 + r.pick(3)).to_u32() },
         41 => .Drop { pick: r.next() },
         42 => .Tick,
-        43 => .Resize { extra: r.pick(20000) },
+        43 => .Resize { extra: r.pick([1u64, 300, 20000][r.pick(3)]) },
         38 => .WallJump { s: r.pick(61).to_i64() - 30 },
         _ => if r.pick(8) == 0 { .Compact } else { .Commit },
     }

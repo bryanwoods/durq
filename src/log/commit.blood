@@ -7,6 +7,8 @@ pub struct Writer {
     pub tail: durq.FileId,
     pub tail_len: u64,
     pub wal_bytes: u64,
+    /// Size of the newest snapshot, or 0.
+    pub snap_bytes: u64,
     pub segment_bytes: u64,
     pub canary: durq.core.Canary,
 }
@@ -55,4 +57,5 @@ pub fn Writer.compact(mut w: Writer, snapshot: [u8], lsn: u64) needs { durq.Disk
     for s in snapshots { if s < lsn { durq.Disk.remove("${w.dir}/${snapshot_name(s)}")? } }
     durq.Disk.sync_dir(w.dir)?
     w.wal_bytes = w.tail_len
+    w.snap_bytes = snapshot.len()
 }
