@@ -44,7 +44,7 @@ Every batch now starts with a marker. A crash could keep the marker and lose the
 ## 4. Working through a full queue could fill the disk
 
 - **Date:** 2027-01-01
-- **Token:** seed 49457, replays as is on commit `b9e3d8e`; the full token is in the trace
+- **Token:** seed 49457, replays as is on commit `8a5995c`; the full token is in the trace
 - **Invariant:** I1 (the queue could not reopen), and through it I9
 - **Trace:** 10,000 steps shrunk to 166: [failures/bug-004-seed-49457.trace](failures/bug-004-seed-49457.trace)
 - **Written by:** agent
