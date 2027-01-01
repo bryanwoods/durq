@@ -1,0 +1,31 @@
+/// The bytes on disk, pinned. If one of these changes, existing logs stop opening.
+namespace durq.log.record_tests
+
+test "every record keeps its bytes, and reads back" {
+    let all: Vec<(durq.core.Record, str)> = [
+        (.Enqueue { id: 1, queue: "q", payload: [7u8, 8], run_at: -2, max_attempts: 5, key: "" }, "20000000b94b77bb010100000000000000feffffffffffffff050000000100000071020000000708"),
+        (.Enqueue { id: 1, queue: "q", payload: [7u8, 8], run_at: -2, max_attempts: 5, key: "k" }, "25000000e4a95d7a060100000000000000feffffffffffffff050000000100000071020000000708010000006b"),
+        (.Lease { id: 1, attempt: 2 }, "0d0000009f22e95302010000000000000002000000"),
+        (.Ack { id: 1, attempt: 2 }, "0d000000fa1a3b6303010000000000000002000000"),
+        (.Nack { id: 1, attempt: 2, run_at: 3 }, "15000000914f9774040100000000000000020000000300000000000000"),
+        (.Dead { id: 1, attempt: 2 }, "0d000000a48bd7c105010000000000000002000000"),
+        (.Revive { id: 1, attempts: 2, run_at: 3 }, "15000000a6c98963070100000000000000020000000300000000000000"),
+        (.Drop { id: 1, attempt: 2 }, "0d0000008ce730b108010000000000000002000000"),
+    ]
+    for x in all {
+        let out: Vec<u8> = []
+        durq.log.encode(mut out, x.0)
+        let hex = ""
+        for b in out { hex.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+        assert hex == x.1
+        let f = durq.log.frame_at(out, 0)?
+        assert f.end == out.len()
+        assert durq.log.decode(out, f)? == x.0
+        // Any single flipped bit is noticed.
+        for i in 0..out.len() {
+            out[i] = out[i] ^ 1
+            assert (try durq.log.frame_at(out, 0)) is .Err(_)
+            out[i] = out[i] ^ 1
+        }
+    }
+}

@@ -5,11 +5,11 @@ pub struct Sweep { pub seeds: u64, pub tally: Tally, pub failed: Vec<(u64, Viola
 
 pub fn Tally.add(mut a: Tally, b: Tally) {
     a.steps += b.steps; a.operations += b.operations; a.commits += b.commits; a.crashes += b.crashes
-    a.failures += b.failures; a.compactions += b.compactions; a.rotted += b.rotted; a.completed += b.completed
+    a.failures += b.failures; a.compactions += b.compactions; a.rotted += b.rotted; a.completed += b.completed; a.refused += b.refused
 }
 
 pub fn Tally.zero() -> Tally {
-    Tally { steps: 0, operations: 0, commits: 0, crashes: 0, failures: 0, compactions: 0, rotted: 0, completed: 0 }
+    Tally { steps: 0, operations: 0, commits: 0, crashes: 0, failures: 0, compactions: 0, rotted: 0, completed: 0, refused: 0 }
 }
 
 /// Runs seeds `start..start + count` on `jobs` threads. With `twice`, each seed runs again and must

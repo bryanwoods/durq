@@ -43,8 +43,33 @@ priv fn keep(h: std.sync.Shared<std.sync.Mutex<Handles>>, move fd: std.os.Fd) ->
     }
 }
 
+/// Room for either system's `struct statvfs`, read as words.
+@repr(C) @derive(Copy)
+priv struct VfsWords { w: [u64; 32] }
+
+pub shareable extern service VfsCalls {
+    /// `path` ends with a zero byte.
+    fn statvfs(@ptr path: [u8], mut out: VfsWords) -> i32 fails { std.os.Errno } = "statvfs"
+}
+
+/// `f_frsize` is the second word on both. `f_bavail` is the fifth on Linux; macOS packs its block
+/// counts into 32 bits each, which puts it in the low half of the fourth.
+priv fn vfs_free(v: VfsWords) -> u64 {
+    let blocks = if std.os.linux() { v.w[4] } else { v.w[3] & 0xffffffff }
+    let size = v.w[1]
+    if size != 0 && blocks > std.u64.MAX / size { std.u64.MAX } else { blocks * size }
+}
+
+priv fn host_free(dir: str) -> u64 needs { VfsCalls } fails { IoError } {
+    let v = VfsWords { w: [0; 32] }
+    let path = std.bytes.of_str(dir)
+    path.push(0)
+    let _ = VfsCalls.statvfs(path, mut v) catch { e => fail IoError { op: "statvfs", path: dir.clone(), why: "error ${e.code}" } }
+    vfs_free(v)
+}
+
 /// The host's file system. `sync` is a full flush: `fsync` on Linux, `F_FULLFSYNC` on macOS.
-pub layer RealDisk: Disk needs { std.sys.Fs } {
+pub layer RealDisk: Disk needs { std.sys.Fs, VfsCalls } {
     let files: std.sync.Shared<std.sync.Mutex<Handles>> = handles_new()
     defer handles_close(move files)
 
@@ -83,6 +108,7 @@ pub layer RealDisk: Disk needs { std.sys.Fs } {
     fn remove(path: str) fails { IoError } {
         std.sys.Fs.remove(path) catch { e => fail io("remove", path, e) }
     }
+    fn free(dir: str) -> u64 fails { IoError } { host_free(dir)? }
     fn sync_dir(dir: str) fails { IoError } {
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io("sync_dir", dir, e) }
     }

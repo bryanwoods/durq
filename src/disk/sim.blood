@@ -38,6 +38,8 @@ pub struct SimImage {
     priv off: bool,
     /// How often durable content has changed.
     priv changes: u64,
+    /// How many bytes of files fit.
+    priv capacity: u64,
 }
 
 /// The simulator's handle on the disk. Production code never sees it.
@@ -58,6 +60,8 @@ pub shareable service DiskCtl {
     fn restore(move i: SimImage);
     /// How often durable content has changed so far.
     fn changes() -> u64;
+    /// Sets how many bytes of files fit.
+    fn resize(capacity: u64);
     /// Flips one byte of a file at rest, at offset `at`.
     fn rot(path: str, at: u64);
 }
@@ -65,7 +69,7 @@ pub shareable service DiskCtl {
 priv fn image_new() -> std.sync.Shared<std.sync.Mutex<SimImage>> {
     std.sync.Shared.new_mutex(SimImage {
         inodes: [], live: Map.new(), durable: Map.new(), dir_ops: [], open: [], locked: .None,
-        armed: .None, cut: .None, off: false, changes: 0,
+        armed: .None, cut: .None, off: false, changes: 0, capacity: std.u64.MAX,
     })
 }
 
@@ -95,6 +99,12 @@ priv fn after(d: SimImage, cut: bool, op: str, path: str) fails { IoError } {
 
 priv fn fires(mut d: SimImage, f: Fault) -> bool {
     if d.armed is .Some(a) && a == f { d.armed = .None; true } else { false }
+}
+
+priv fn room(d: SimImage) -> u64 {
+    let used: u64 = 0
+    for i in d.live.values_view() { used += d.inodes[i].live.len() }
+    if used >= d.capacity { 0 } else { d.capacity - used }
 }
 
 priv fn inode(d: SimImage, f: FileId, op: str) -> u64 fails { IoError } {
@@ -212,11 +222,14 @@ pub layer SimDisk(): Disk, DiskCtl {
             let cut = step(mut d, "append", "file ${f.raw}")?
             let failed = fires(mut d, .Append)
             // A failed append leaves half of itself behind.
-            let n = if failed { bytes.len() / 2 } else { bytes.len() }
+            let free = room(d)
+            let full = bytes.len() > free
+            let n = if failed { std.num.min(bytes.len() / 2, free) } else { std.num.min(bytes.len(), free) }
             let at = d.inodes[i].live.len()
             d.inodes[i].live.push_bytes(bytes[0..n])
             d.inodes[i].pending.push(Write { at, bytes: bytes[0..n].to_vec(), cut: false })
             if failed { fail bad("append", "file ${f.raw}", "injected: no space") }
+            if full { fail bad("append", "file ${f.raw}", "the disk is full") }
             after(d, cut, "append", "file ${f.raw}")?
         }
     }
@@ -299,6 +312,8 @@ pub layer SimDisk(): Disk, DiskCtl {
         }
     }
 
+    fn free(_dir: str) -> u64 fails { IoError } { std.sync.Shared.with_mutex(disk) { mut d => room(d) } }
+
     fn sync_dir(dir: str) fails { IoError } {
         std.sync.Shared.with_mutex(disk) { mut d =>
             let cut = step(mut d, "sync_dir", dir)?
@@ -338,6 +353,7 @@ pub layer SimDisk(): Disk, DiskCtl {
     fn restore(move i: SimImage) {
         std.sync.Shared.with_mutex(disk) { mut d => d = i.clone() }
     }
+    fn resize(capacity: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.capacity = capacity } }
     fn changes() -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.changes } }
     fn rot(path: str, at: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>

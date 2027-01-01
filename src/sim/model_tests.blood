@@ -17,12 +17,13 @@ test "the state machine agrees with the reference model" (seed: u64, mut t: std.
         let now = durq.core.Now { mono, wall, random: t.pick(1000000000000) }
         let q = if t.bool() { "a" } else { "b" }
         let tok = if tokens.len() > 0 { tokens[t.pick(tokens.len())] } else { durq.core.Token { id: 9, attempt: 1 } }
-        match t.pick(9) {
+        match t.pick(12) {
             0 | 1 => {
                 let at = durq.core.after(wall, t.pick(3) * SECOND)
                 let max = (1 + t.pick(3)).to_u32()
                 let body = [t.pick(256).to_u8()]
-                assert real.enqueue(q, body, at, max, mut log)? == model.enqueue(q, body, at, max)
+                let key = if t.bool() { "" } else { "k${t.pick(4)}" }
+                assert real.enqueue_once(q, key, body, at, max, mut log)?.0 == model.enqueue_once(q, key, body, at, max)
             },
             2 | 3 => {
                 let n = 1 + t.pick(3)
@@ -50,7 +51,23 @@ test "the state machine agrees with the reference model" (seed: u64, mut t: std.
                 let ok = try { real.extend(tok, by, now, mut log)?; true } catch { durq.core.Reject.StaleLease => false, _ => ? }
                 assert ok == model.extend(tok, by, now)
             },
-            7 => {
+            8 => {
+                let (id, more) = (1 + t.pick(12), (1 + t.pick(3)).to_u32())
+                let ok = try { real.revive(id, more, now, mut log)?; true } catch {
+                    durq.core.Reject.NoJob | durq.core.Reject.NotDead | durq.core.Reject.Busy => false,
+                    _ => ?,
+                }
+                assert ok == model.revive(id, more, now)
+            },
+            9 => {
+                let id = 1 + t.pick(12)
+                let ok = try { real.drop_job(id, now, mut log)?; true } catch {
+                    durq.core.Reject.NoJob | durq.core.Reject.NotDead | durq.core.Reject.Busy => false,
+                    _ => ?,
+                }
+                assert ok == model.drop_job(id, now)
+            },
+            7 | 10 => {
                 mono += t.pick(5) * SECOND
                 wall += t.int_span(-20, 20) * 1000000000
             },

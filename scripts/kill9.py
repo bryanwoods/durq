@@ -14,8 +14,10 @@ unsure = set()     # ids whose ack was sent but never answered
 unsure_new = 0     # enqueues sent but never answered
 leases = set()     # every (id, attempt) handed out
 seen = set()       # unconfirmed enqueues that later turned up
+keys = {}          # key -> payload, for enqueues sent but never answered
+owner = {}         # payload -> the one job id that may carry it
 problems = []
-counts = {"enqueue": 0, "lease": 0, "ack": 0, "stale": 0, "kills": 0, "drains": 0}
+counts = {"enqueue": 0, "lease": 0, "ack": 0, "stale": 0, "kills": 0, "retried": 0, "drains": 0}
 
 
 def log(*event):
@@ -47,6 +49,8 @@ def took(jobs):
         leases.add(key)
         if j["id"] in done:
             problem(f"job {j['id']} came back after its ack was confirmed")
+        if owner.setdefault(j["payload"], j["id"]) != j["id"]:
+            problem(f"jobs {owner[j['payload']]} and {j['id']} came from one enqueue")
         if j["id"] in payloads:
             if payloads[j["id"]] != j["payload"]:
                 problem(f"job {j['id']} came back with a different payload")
@@ -63,9 +67,9 @@ def load(stop, r):
         while not stop.is_set():
             roll = r.random()
             if roll < 0.5 or (roll < 0.8 and not held and r.random() < 0.3):
-                payload = base64.b64encode(r.randbytes(r.randrange(600))).decode()
-                sent = ("enqueue", None)
-                status, out = c.call("/queues/q/jobs", {"payload": payload, "max_attempts": 1000000})
+                payload = base64.b64encode(r.randbytes(16 + r.randrange(600))).decode()
+                sent = ("enqueue", payload)
+                status, out = c.call("/queues/q/jobs", {"payload": payload, "max_attempts": 1000000, "key": payload[:20]})
                 sent = None
                 with lock:
                     if status != 201:
@@ -74,6 +78,8 @@ def load(stop, r):
                     if out["id"] in payloads:
                         problem(f"id {out['id']} was given out twice")
                     payloads[out["id"]] = payload
+                    if owner.setdefault(payload, out["id"]) != out["id"]:
+                        problem(f"job {out['id']} came from an enqueue that already made {owner[payload]}")
                     counts["enqueue"] += 1
                     log("enqueued", out["id"])
             elif not held:
@@ -101,6 +107,7 @@ def load(stop, r):
         with lock:
             if sent and sent[0] == "enqueue":
                 unsure_new += 1
+                keys[sent[1][:20]] = sent[1]
             if sent and sent[0] == "ack":
                 unsure.add(sent[1])
 
@@ -109,7 +116,7 @@ def start():
     p = subprocess.Popen(
         [binary, "serve", "--dir", data, "--port", str(port), "--workers", "16", "--segment-bytes", "20000",
          "--compact-min-bytes", "60000"], stderr=subprocess.PIPE, text=True)
-    line = p.stderr.readline()
+    line = p.stderr.readline() + p.stderr.readline()
     if "serving" not in line:
         problem(f"the server did not start: {line.strip()} {p.stderr.read().strip()}")
         sys.exit(1)
@@ -124,6 +131,23 @@ def check_counts(c):
     high = known_open + unsure_new
     if not low <= live <= high:
         problem(f"{live} jobs are live, expected {low} to {high}")
+
+
+def retry(c):
+    """Sends every unanswered enqueue again. Each must end up as exactly one job."""
+    global unsure_new
+    for key, payload in list(keys.items()):
+        # A key is forgotten once its job is finished, so those cannot be repeated safely.
+        if owner.get(payload) not in done | unsure:
+            status, out = c.call("/queues/q/jobs", {"payload": payload, "max_attempts": 1000000, "key": key})
+            if status not in (200, 201):
+                problem(f"a repeated enqueue answered {status}")
+            if owner.setdefault(payload, out["id"]) != out["id"]:
+                problem(f"repeating an enqueue made job {out['id']} beside {owner[payload]}")
+            payloads[out["id"]] = payload
+            counts["retried"] += 1
+            unsure_new -= 1
+    keys.clear()
 
 
 def drain(c):
@@ -151,6 +175,8 @@ began = time.time()
 for i in range(rounds):
     server = start()
     c = Client()
+    check_counts(c)
+    retry(c)
     check_counts(c)
     if i % 50 == 49:
         drain(c)

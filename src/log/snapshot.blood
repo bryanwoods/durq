@@ -24,7 +24,7 @@ pub fn encode_snapshot(s: durq.core.State, lsn: u64) -> Vec<u8> {
     ids.sort()
     for id in ids {
         let .Some(j) = s.jobs.get_view(id) else { continue }
-        let at = begin(mut out, T_SNAP_JOB)
+        let at = begin(mut out, if j.key.is_empty() { T_SNAP_JOB } else { T_SNAP_JOB_KEYED })
         out.push_u64_le(id)
         out.push_u64_le(j.run_at.to_u64())
         out.push_u32_le(j.attempt)
@@ -32,6 +32,7 @@ pub fn encode_snapshot(s: durq.core.State, lsn: u64) -> Vec<u8> {
         out.push(match j.phase { .Ready => 0u8, .Leased => 1, .Dead => 2 })
         put_bytes(mut out, std.bytes.of_str(j.queue))
         put_bytes(mut out, j.payload)
+        if !j.key.is_empty() { put_bytes(mut out, std.bytes.of_str(j.key)) }
         seal(mut out, at)
     }
     let crc = std.hash.crc32c(out)
@@ -60,7 +61,7 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
                 let done = r.u64(body)?
                 s.set_done(r.text(body)?, done)
             },
-            T_SNAP_JOB => {
+            T_SNAP_JOB | T_SNAP_JOB_KEYED => {
                 let id = r.u64(body)?
                 let run_at = r.u64(body)?.to_i64()
                 let attempt = r.u32(body)?
@@ -70,7 +71,8 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
                 let phase: durq.core.Phase = match body[r.at - 1] { 0 => .Ready, 1 => .Leased, 2 => .Dead, _ => fail Torn { at } }
                 let queue = r.text(body)?
                 let payload = r.bytes(body)?
-                let job = durq.core.Job { id, queue, payload, run_at, attempt, max_attempts, phase, deadline: 0 }
+                let key = if f.kind == T_SNAP_JOB_KEYED { r.text(body)? } else { "" }
+                let job = durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 0 }
                 s.adopt(move job) catch { _ => fail Torn { at } }
             },
             _ => fail Torn { at },

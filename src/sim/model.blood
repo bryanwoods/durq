@@ -8,6 +8,7 @@ pub enum Fate { Ready, Leased, Dead }
 pub struct Entry {
     pub id: u64,
     pub queue: str,
+    pub key: str,
     pub payload: Vec<u8>,
     pub run_at: i64,
     pub attempt: u32,
@@ -62,10 +63,15 @@ pub fn Model.expire(mut m: Model, now: durq.core.Now) {
 }
 
 pub fn Model.enqueue(mut m: Model, queue: str, payload: [u8], run_at: i64, max_attempts: u32) -> u64 {
+    m.enqueue_once(queue, "", payload, run_at, max_attempts)
+}
+
+pub fn Model.enqueue_once(mut m: Model, queue: str, key: str, payload: [u8], run_at: i64, max_attempts: u32) -> u64 {
+    if !key.is_empty() { for e in m.all { if e.queue == queue && e.key == key { return e.id } } }
     if !spend(mut m) { return 0 }
     m.count += 1
     m.all.push(Entry {
-        id: m.count, queue: queue.clone(), payload: payload.to_vec(), run_at, attempt: 0, max_attempts,
+        id: m.count, queue: queue.clone(), key: key.clone(), payload: payload.to_vec(), run_at, attempt: 0, max_attempts,
         fate: .Ready, deadline: 0,
     })
     m.count
@@ -127,6 +133,23 @@ pub fn Model.extend(mut m: Model, t: durq.core.Token, by: u64, now: durq.core.No
     true
 }
 
+pub fn Model.revive(mut m: Model, id: u64, attempts: u32, now: durq.core.Now) -> bool {
+    m.expire(now)
+    let .Some(i) = m.find(id) else { return false }
+    if !(m.all[i].fate is .Dead) || !spend(mut m) { return false }
+    m.all[i].fate = .Ready
+    m.all[i].run_at = now.wall
+    m.all[i].max_attempts = m.all[i].attempt + attempts
+    true
+}
+
+pub fn Model.drop_job(mut m: Model, id: u64, now: durq.core.Now) -> bool {
+    m.expire(now)
+    let .Some(i) = m.find(id) else { return false }
+    if m.all[i].fate is .Leased || !spend(mut m) { return false }
+    (try m.all.remove(i)) is .Ok(_)
+}
+
 /// A crash and restart: every lease ends, and a job on its last attempt is dead.
 pub fn Model.crash(mut m: Model) {
     for i in 0..m.all.len() {
@@ -141,7 +164,7 @@ pub fn Model.crash(mut m: Model) {
 pub fn Model.diff_job(m: Model, s: durq.core.State, id: u64) -> Option<str> {
     match (m.find(id), s.jobs.get_view(id)) {
         (.None, .None) => .None,
-        (.None, .Some(_)) => .Some("job $id exists, model says it is done"),
+        (.None, .Some(_)) => .Some("job $id exists, model says it is gone"),
         (.Some(i), .None) => .Some("job $id is missing, model says ${m.all[i].fate}"),
         (.Some(i), .Some(j)) => {
             let e = m.all[i]
@@ -150,7 +173,7 @@ pub fn Model.diff_job(m: Model, s: durq.core.State, id: u64) -> Option<str> {
                 .Leased => e.fate is .Leased && j.deadline == e.deadline,
                 .Dead => e.fate is .Dead,
             }
-            if same && j.attempt == e.attempt && j.max_attempts == e.max_attempts && j.queue == e.queue && j.payload == e.payload {
+            if same && j.attempt == e.attempt && j.max_attempts == e.max_attempts && j.queue == e.queue && j.key == e.key && j.payload == e.payload {
                 .None
             } else {
                 .Some("job $id is ${j.phase} attempt ${j.attempt}, model says ${e.fate} attempt ${e.attempt}")

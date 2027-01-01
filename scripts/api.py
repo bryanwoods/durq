@@ -1,21 +1,23 @@
 """Checks every HTTP route and error code against a running binary. Usage: api.py PATH_TO_DURQ"""
-import base64, json, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
+import base64, json, resource, signal, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 
 binary = sys.argv[1]
 home = tempfile.TemporaryDirectory()
 
 
-def start():
-    p = subprocess.Popen([binary, "serve", "--dir", home.name + "/d", "--port", "0"], stderr=subprocess.PIPE, text=True)
+def start(name="d", **options):
+    p = subprocess.Popen([binary, "serve", "--dir", f"{home.name}/{name}", "--port", "0"], stderr=subprocess.PIPE, text=True, **options)
+    p.stderr.readline()
     return p, p.stderr.readline().split()[2]
 
 
-def call(method, path, body=None):
+def call(method, path, body=None, headers={}):
     data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else None
     try:
-        with urllib.request.urlopen(urllib.request.Request(url + path, data, method=method), timeout=10) as r:
+        with urllib.request.urlopen(urllib.request.Request(url + path, data, headers, method=method), timeout=10) as r:
             raw = r.read()
-            return r.status, json.loads(raw) if raw else None
+            kind = r.headers.get("Content-Type", "")
+            return r.status, (json.loads(raw) if "json" in kind else raw.decode()) if raw else None
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read())
 
@@ -62,11 +64,74 @@ threads = [threading.Thread(target=lambda: ids.append(call("POST", "/queues/d/jo
 [t.start() for t in threads], [t.join() for t in threads]
 assert len(set(ids)) == 64
 
+# A repeated key gives back the same job until that job is finished.
+expect(call("POST", "/queues/k/jobs", {"payload": "", "key": "x"}), 201, {"id": 70})
+expect(call("POST", "/queues/k/jobs", {"payload": "", "key": "x"}), 200, {"id": 70})
+expect(call("POST", "/queues/k2/jobs", {"payload": "", "key": "x"}), 201, {"id": 71})
+expect(call("POST", "/queues/k/jobs", {"payload": "", "key": "x" * 257}), 413)
+expect(call("POST", "/queues/k/lease", {}), 200)
+expect(call("DELETE", "/jobs/70"), 409)
+expect(call("POST", "/jobs/70/ack", {"attempt": 1}), 204)
+expect(call("POST", "/queues/k/jobs", {"payload": "", "key": "x"}), 201, {"id": 72})
+
+# Dead jobs can be retried, with attempt numbers carrying on, or deleted.
+expect(call("POST", "/jobs/71/retry", {}), 409)
+expect(call("POST", "/jobs/2/retry", {"attempts": 1}), 204)
+expect(call("POST", "/queues/a/lease", {}), 200, {"jobs": [{"id": 2, "attempt": 2, "payload": b64(b"two")}]})
+expect(call("POST", "/jobs/2/ack", {"attempt": 1}), 409)
+expect(call("POST", "/jobs/2/nack", {"attempt": 2}), 204)
+expect(call("GET", "/queues/a/dead?after=1"), 200, {"jobs": [{"id": 2, "attempt": 2, "payload": b64(b"two")}]})
+expect(call("GET", "/queues/a/dead?after=2"), 200, {"jobs": []})
+expect(call("DELETE", "/jobs/2"), 204)
+expect(call("DELETE", "/jobs/2"), 404)
+expect(call("POST", "/jobs/2/retry", {}), 404)
+
+# A lease that runs out on an idle queue is noticed without anyone asking.
+expect(call("POST", "/queues/idle/jobs", {"payload": "", "max_attempts": 1}), 201)
+expect(call("POST", "/queues/idle/lease", {"lease_ms": 1}), 200)
+time.sleep(1.5)
+expect(call("GET", "/queues/idle/stats"), 200, {"ready": 0, "leased": 0, "dead": 1, "done": 0})
+
+# Web pages are refused, whether they say so or hide behind a name that points here.
+expect(call("POST", "/queues/a/jobs", {"payload": ""}, {"Origin": "https://example.com"}), 403)
+expect(call("GET", "/queues", None, {"Host": "evil.example:80"}), 403)
+expect(call("GET", "/queues", None, {"Host": "localhost.evil.example"}), 403)
+expect(call("GET", "/queues", None, {"Host": "localhost:1"}), 200)
+
+expect(call("GET", "/healthz"), 200, {"status": "ok"})
+names = [q["name"] for q in call("GET", "/queues")[1]["queues"]]
+assert names == sorted(names) and "idle" in names, names
+text = call("GET", "/metrics")[1]
+assert "durq_up 1\n" in text and 'durq_queue_jobs{queue="idle",state="dead"} 1\n' in text, text
+
 before = call("GET", "/queues/a/stats")
 server.terminate()
 assert server.wait() == 0
 server, url = start()
 expect(call("GET", "/queues/a/stats"), *before)
+server.terminate()
+server.wait()
+
+# A write that really fails stops the server, with the reason, and what was confirmed survives.
+def small_files():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, 100_000))
+
+
+server, url = start("limited", preexec_fn=small_files)
+confirmed = 0
+while True:
+    status, _ = call("POST", "/queues/a/jobs", {"payload": b64(b"x" * 3000)})
+    if status != 201:
+        assert status == 503, status
+        break
+    confirmed += 1
+assert server.wait(10) == 1
+reason = server.stderr.read()
+assert "stopped because the disk failed: append" in reason, reason
+server, url = start("limited")
+ready = call("GET", "/queues/a/stats")[1]["ready"]
+assert confirmed <= ready <= confirmed + 1, (confirmed, ready)
 server.terminate()
 server.wait()
 print("api: ok")

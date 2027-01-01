@@ -83,7 +83,7 @@ test "after a failed fsync every call is refused and nothing more is written" {
         let q = durq.Queue.open("/q", small())?
         defer q.abandon()
         durq.DiskCtl.arm(.Sync)
-        let first: Result<u64, durq.QueueFailed> = try { .Ok(q.enqueue("a", [1u8], durq.EnqueueOpts {})?) } catch {
+        let first: Result<u64, durq.QueueFailed> = try { .Ok(q.enqueue("a", [1u8], durq.EnqueueOpts {})?.id) } catch {
             durq.QueueFailed {} => .Err(durq.QueueFailed {}),
             _ => .Ok(0),
         }

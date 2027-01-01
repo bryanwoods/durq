@@ -28,6 +28,8 @@ pub shareable service Disk {
     fn rename(from: str, to: str) fails { IoError };
     /// Not durable until `sync_dir`.
     fn remove(path: str) fails { IoError };
+    /// Bytes this process could still write to the file system holding `dir`.
+    fn free(dir: str) -> u64 fails { IoError };
     fn sync_dir(dir: str) fails { IoError };
     /// Takes an exclusive lock, held until `close`. Fails at once if another process holds it.
     fn lock(path: str) -> FileId fails { IoError };

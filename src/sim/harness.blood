@@ -7,6 +7,8 @@ pub const DIR: str = "/q"
 priv const SECOND: u64 = 1000000000
 /// How often every job is compared, rather than only the ones an action touched.
 priv const FULL_CHECK: u64 = 64
+/// What the queue must keep free on a disk that can fill.
+priv const RESERVE: u64 = 2000
 
 @derive(Eq)
 pub struct Violation { pub id: str, pub why: str, pub step: u64 }
@@ -14,22 +16,25 @@ pub struct Violation { pub id: str, pub why: str, pub step: u64 }
 @derive(Copy, Show)
 pub struct Tally {
     pub steps: u64, pub operations: u64, pub commits: u64, pub crashes: u64, pub failures: u64,
-    pub compactions: u64, pub rotted: u64, pub completed: u64,
+    pub compactions: u64, pub rotted: u64, pub completed: u64, pub refused: u64,
 }
 
 pub struct Outcome { pub violation: Option<Violation>, pub hash: u64, pub tally: Tally, pub trace: Vec<str>, pub disk: Vec<str> }
 
 /// One request, with everything needed to repeat it on a model.
 priv enum Op {
-    Enqueue { queue: str, payload: Vec<u8>, run_at: i64, max_attempts: u32 },
+    Enqueue { queue: str, key: str, payload: Vec<u8>, run_at: i64, max_attempts: u32 },
     Lease { queue: str, max: u64, lease_ns: u64 },
     Ack { t: durq.core.Token },
     Nack { t: durq.core.Token, retry_ns: Option<u64> },
     Extend { t: durq.core.Token, by_ns: u64 },
+    Revive { id: u64, attempts: u32 },
+    Drop { id: u64 },
+    Sweep,
 }
 
 @derive(Eq)
-priv enum Answer { Id { id: u64 }, Leased { tokens: Vec<durq.core.Token> }, Accepted, Stale }
+priv enum Answer { Id { id: u64 }, Leased { tokens: Vec<durq.core.Token> }, Accepted, Stale, Full }
 
 /// A caller that has not been answered, because its records are not durable yet.
 priv struct Waiting { priv lsn: u64, priv worker: u64, priv tokens: Vec<durq.core.Token>, priv acked: Option<u64> }
@@ -92,7 +97,7 @@ priv fn queue_name(n: u64) -> str { if n == 0 { "alpha" } else { "beta" } }
 priv fn config(c: Run) -> durq.Config {
     durq.Config {
         segment_bytes: c.climate.segment_bytes, compact_min_bytes: c.climate.compact_min_bytes,
-        batch_ns: 0, canary: c.canary,
+        batch_ns: 0, canary: c.canary, reserve_bytes: RESERVE, max_live_bytes: std.u64.MAX,
     }
 }
 
@@ -100,11 +105,14 @@ priv fn config(c: Run) -> durq.Config {
 
 priv fn ask_model(mut m: Model, op: Op, now: durq.core.Now) -> Answer {
     match op {
-        .Enqueue { queue, payload, run_at, max_attempts } => .Id(m.enqueue(queue, payload, run_at, max_attempts)),
+        .Enqueue { queue, key, payload, run_at, max_attempts } => .Id(m.enqueue_once(queue, key, payload, run_at, max_attempts)),
         .Lease { queue, max, lease_ns } => .Leased(m.lease(queue, max, lease_ns, now)),
         .Ack { t } => if m.ack(t, now) { .Accepted } else { .Stale },
         .Nack { t, retry_ns } => if m.nack(t, retry_ns, now) { .Accepted } else { .Stale },
         .Extend { t, by_ns } => if m.extend(t, by_ns, now) { .Accepted } else { .Stale },
+        .Revive { id, attempts } => if m.revive(id, attempts, now) { .Accepted } else { .Stale },
+        .Drop { id } => if m.drop_job(id, now) { .Accepted } else { .Stale },
+        .Sweep => { m.expire(now); .Accepted },
     }
 }
 
@@ -113,9 +121,9 @@ priv fn ask_queue(mut c: Run, q: durq.Queue, op: Op) -> Option<(Answer, u64)> ne
     let wrong: Option<str> = .None
     let out: Option<(Answer, u64)> = try {
         match op {
-            .Enqueue { queue, payload, run_at, max_attempts } => {
-                let p = q.submit_enqueue(queue, payload, durq.EnqueueOpts { run_at: .Some(run_at), max_attempts })?
-                .Some((Answer.Id(p.value), p.lsn))
+            .Enqueue { queue, key, payload, run_at, max_attempts } => {
+                let p = q.submit_enqueue(queue, payload, durq.EnqueueOpts { run_at: .Some(run_at), max_attempts, dedupe_key: .Some(key.clone()) })?
+                .Some((Answer.Id(p.value.id), p.lsn))
             },
             .Lease { queue, max, lease_ns } => {
                 let p = q.submit_lease(queue, max, lease_ns)?
@@ -128,11 +136,15 @@ priv fn ask_queue(mut c: Run, q: durq.Queue, op: Op) -> Option<(Answer, u64)> ne
             .Ack { t } => { let p = q.submit_ack(t)?; .Some((Answer.Accepted, p.lsn)) },
             .Nack { t, retry_ns } => { let p = q.submit_nack(t, retry_ns)?; .Some((Answer.Accepted, p.lsn)) },
             .Extend { t, by_ns } => { let p = q.submit_extend(t, by_ns)?; .Some((Answer.Accepted, p.lsn)) },
+            .Revive { id, attempts } => { let p = q.submit_revive(id, attempts)?; .Some((Answer.Accepted, p.lsn)) },
+            .Drop { id } => { let p = q.submit_drop(id)?; .Some((Answer.Accepted, p.lsn)) },
+            .Sweep => .Some((Answer.Accepted, q.submit_sweep()?)),
         }
     } catch {
         durq.QueueFailed {} => .None,
-        durq.core.Reject.StaleLease => .Some((Answer.Stale, 0)),
-        durq.core.Reject.TooLarge | durq.core.Reject.BadAttempts | durq.core.Reject.Unsupported => {
+        durq.core.Reject.Full => .Some((Answer.Full, 0)),
+        durq.core.Reject.StaleLease | durq.core.Reject.NoJob | durq.core.Reject.Busy | durq.core.Reject.NotDead => .Some((Answer.Stale, 0)),
+        durq.core.Reject.TooLarge | durq.core.Reject.BadAttempts => {
             wrong = .Some("a valid request was refused")
             .None
         },
@@ -147,7 +159,8 @@ priv fn judge(mut c: Run, got: Answer, want: Answer) {
     match got {
         .Accepted => violate(mut c, "I2", "a stale token was accepted"),
         .Stale => violate(mut c, "I1", "a current token was refused"),
-        .Id { id } => violate(mut c, "I1", "a new job got id $id"),
+        .Id { id } => violate(mut c, "I1", "enqueue answered id $id"),
+        .Full => violate(mut c, "I9", "refused a job with plenty of room"),
         .Leased { tokens } => violate(mut c, "I5", "${tokens.len()} jobs were leased, or in the wrong order"),
     }
 }
@@ -175,6 +188,13 @@ priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { dur
     let (got, lsn) = move answer
     if c.failed is .Some(_) { violate(mut c, "I8", "a failed queue answered a request"); return }
     c.tally.operations += 1
+    if got is .Full {
+        // Refused before anything happened, so the model never hears of it.
+        if !c.climate.small_disk { judge(mut c, got, .Stale) }
+        c.tally.refused += 1
+        stir(mut c, 3)
+        return
+    }
     if !(op is .Enqueue { .. }) { c.head.expire(now) }
     if got is .Leased(tokens) { check_leases(mut c, tokens) }
     let want = ask_model(mut c.head, op, now)
@@ -190,11 +210,11 @@ priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { dur
         },
         .Accepted => {
             stir(mut c, 1)
-            let t = match op { .Ack { t } => t, .Nack { t, .. } => t, .Extend { t, .. } => t, _ => durq.core.Token { id: 1, attempt: 0 } }
+            let t = match op { .Ack { t } => t, .Nack { t, .. } => t, .Extend { t, .. } => t, .Revive { id, .. } => durq.core.Token { id, attempt: 0 }, .Drop { id } => durq.core.Token { id, attempt: 0 }, _ => durq.core.Token { id: 1, attempt: 0 } }
             touched.push(t)
             if op is .Ack { .. } { waiter.acked = .Some(t.id) }
         },
-        .Stale => stir(mut c, 2),
+        .Stale | .Full => stir(mut c, 2),
     }
     if !(got is .Stale) { c.waiting.push(move waiter) }
     c.ops.push((move op, now))
@@ -245,6 +265,7 @@ priv fn commit(mut c: Run, q: durq.Queue, compact: bool) needs { durq.Disk, durq
         .Err(_) => if c.failed is .None {
             c.failed = .Some((durq.DiskCtl.changes(), 3))
             c.tally.failures += 1
+            if (q.failure() ?? "").contains("disk is full") { violate(mut c, "I9", "the queue filled the disk and failed") }
             note(mut c, "    the queue failed: ${q.failure() ?? ""}")
         },
     }
@@ -286,12 +307,12 @@ priv fn live(mut c: Run, q: durq.Queue) -> Down
         c.id = i
         c.tally.steps += 1
         match a {
-            .Enqueue { queue, size, delay_s, max_attempts } => {
+            .Enqueue { queue, key, size, delay_s, max_attempts } => {
                 let r = Rng.of(c.seed, 5, i)
                 let payload: Vec<u8> = []
                 for _ in 0..size { payload.push(r.next().to_u8()) }
                 let run_at = c.wall + (delay_s * SECOND).to_i64()
-                perform(mut c, q, .Enqueue { queue: queue_name(queue), payload, run_at, max_attempts }, 0)
+                perform(mut c, q, .Enqueue { queue: queue_name(queue), key: if key == 0 { "" } else { "k$key" }, payload, run_at, max_attempts }, 0)
             },
             .Lease { worker, queue, max, for_s } =>
                 perform(mut c, q, .Lease { queue: queue_name(queue), max, lease_ns: for_s * SECOND }, worker),
@@ -310,6 +331,19 @@ priv fn live(mut c: Run, q: durq.Queue) -> Down
                 let t = choose(c, worker, pick)
                 perform(mut c, q, .Extend { t, by_ns: by_s * SECOND }, worker)
             },
+            .Revive { pick, attempts } => {
+                let dead = [e.id for e in c.head.all if e.fate is .Dead]
+                let id = if dead.len() > 0 && pick % 8 != 0 { dead[pick / 8 % dead.len()] } else { 1 + pick / 8 % (c.head.count + 1) }
+                perform(mut c, q, .Revive { id, attempts }, 0)
+            },
+            .Drop { pick } => {
+                let id = if c.head.all.len() > 0 { c.head.all[pick % c.head.all.len()].id } else { 1 }
+                perform(mut c, q, .Drop { id }, 0)
+            },
+            .Tick => perform(mut c, q, .Sweep, 0),
+            // Only ever leaves more than the queue has asked to keep: a disk somebody else fills is a
+            // failure nothing can prevent.
+            .Resize { extra } => if c.climate.small_disk && c.failed is .None { resize(mut c, q, extra) },
             .Pass { s } => { c.mono += s * SECOND; c.wall += (s * SECOND).to_i64() },
             .WallJump { s } => c.wall += s * 1000000000,
             .Commit => commit(mut c, q, false),
@@ -331,10 +365,22 @@ priv fn live(mut c: Run, q: durq.Queue) -> Down
     drain(mut c, q)
 }
 
+/// Gives the disk `extra` bytes beyond what the queue needs to stay safe right now.
+priv fn resize(mut c: Run, q: durq.Queue, extra: u64) needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random, durq.TimeCtl } {
+    if durq.DiskCtl.is_off() { return }
+    commit(mut c, q, false)
+    if c.failed is .Some(_) { return }
+    durq.DiskCtl.resize(std.u64.MAX)
+    let used = std.u64.MAX - (durq.Disk.free(DIR) ?? std.u64.MAX)
+    durq.DiskCtl.resize(used + q.space_needed() + extra)
+    q.refresh_free()
+}
+
 /// The faults are over: with idle workers, every job must now finish within a few rounds (G2).
 priv fn drain(mut c: Run, q: durq.Queue) -> Down
     needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random, durq.TimeCtl } {
     // Clears faults that were armed but never hit.
+    durq.DiskCtl.resize(std.u64.MAX)
     if durq.DiskCtl.disarm() { note(mut c, "faults cleared") }
     let rounds: u64 = 0
     while c.violation is .None {
@@ -481,7 +527,7 @@ pub fn run_with(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, look_inside
             mono: 1000 * SECOND, wall: 1700000000000000000, base: Model.new(), base_lsn: 1, ops: [], head: Model.new(),
             promised: 1, issued: 1, waiting: [], held: [[], [], [], []], acks: Map.new(), failed: .None, cut_seed: 0,
             violation: .None, hash: seed, look_inside, tracing, trace: [],
-            tally: Tally { steps: 0, operations: 0, commits: 0, crashes: 0, failures: 0, compactions: 0, rotted: 0, completed: 0 },
+            tally: Tally.zero(),
         }
         let next = reopen(mut c)
         while move next is .Some(q) {

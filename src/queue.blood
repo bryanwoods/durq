@@ -1,15 +1,22 @@
 /// The public API. Callers `submit` under a short lock, then wait for the batch holding their records
-/// to be fsynced. Whoever gets the I/O lock first writes for everyone waiting.
+/// to be fsynced. One waiter leads: it writes for everyone, wakes exactly those whose records are now
+/// durable, and hands the lead to one of the rest.
 namespace durq
 
 pub struct Config {
     pub segment_bytes: u64 = 67108864,
-    /// A batch closes at this many records or after `batch_ns`, whichever comes first.
+    /// How long a leader holds the batch open for others to join, and how many records end that early.
+    /// Zero is usually best: while one batch is being fsynced, the next fills by itself.
     pub batch_records: u64 = 256,
-    pub batch_ns: u64 = 2000000,
+    pub batch_ns: u64 = 0,
     /// Compact once the log exceeds `compact_ratio` times the live data, and at least this much.
     pub compact_min_bytes: u64 = 4194304,
     pub compact_ratio: u64 = 4,
+    /// New jobs are refused once live jobs take this much. They are all held in memory.
+    pub max_live_bytes: u64 = 1073741824,
+    /// New jobs are refused unless this much disk would remain beyond what recovery and one
+    /// compaction need. Filling the disk completely would fail the queue and stop it reopening.
+    pub reserve_bytes: u64 = 16777216,
     pub canary: durq.core.Canary = .None,
 }
 
@@ -17,8 +24,17 @@ pub struct EnqueueOpts {
     /// Wall-clock nanoseconds since the epoch; `.None` is now.
     pub run_at: Option<i64> = .None,
     pub max_attempts: u32 = 5,
-    /// Reserved. Not implemented in v1, so setting it is refused rather than ignored.
+    /// While a job with this key exists in the queue, enqueueing it again returns that job instead of
+    /// adding one. Makes an enqueue whose answer was lost safe to repeat. Forgotten once the job is
+    /// finished or deleted.
     pub dedupe_key: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Enqueued {
+    pub id: u64,
+    /// False when the key matched a job that already existed.
+    pub is_new: bool,
 }
 
 /// The queue hit an I/O error it cannot recover from. It refuses every call until reopened.
@@ -27,6 +43,27 @@ pub struct QueueFailed {}
 
 /// An answer that must not be given out until every record before `lsn` is durable.
 pub struct Pending<T> { pub value: T, pub lsn: u64 }
+
+/// A caller parked until the leader wakes it.
+priv struct Waiter { priv lsn: u64, priv flag: std.sync.Shared<std.sync.WaitFlag> }
+
+/// Upper bounds of the commit-time buckets, in microseconds. Slower commits go in one more.
+pub const COMMIT_BUCKETS_US: [u64; 9] = [500, 1000, 2500, 5000, 10000, 25000, 100000, 500000, 2500000]
+
+/// Counters since the queue was opened, and sizes as of now.
+@derive(Copy)
+pub struct Gauges {
+    pub jobs: u64,
+    pub live_bytes: u64,
+    pub wal_bytes: u64,
+    pub free_bytes: u64,
+    pub records: u64,
+    pub refused_full: u64,
+    pub compactions: u64,
+    pub commits: u64,
+    pub commit_ns: u64,
+    pub commit_buckets: [u64; 10],
+}
 
 priv struct Mem {
     priv m: durq.core.Machine,
@@ -37,6 +74,12 @@ priv struct Mem {
     /// Every record before this is durable.
     priv durable: u64,
     priv failed: Option<str>,
+    priv leading: bool,
+    priv waiters: Vec<Waiter>,
+    /// Free disk space and the tail segment's size as of the last commit.
+    priv free: u64,
+    priv tail_len: u64,
+    priv g: Gauges,
 }
 
 pub struct Queue {
@@ -54,7 +97,12 @@ pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { Io
     Queue {
         mem: std.sync.Mutex.new(Mem {
             m: durq.core.Machine { state, canary: cfg.canary }, batch: [], batch_records: 0,
-            next_lsn, durable: next_lsn, failed: .None,
+            next_lsn, durable: next_lsn, failed: .None, leading: false, waiters: Vec.new_linear<Waiter>(),
+            free: Disk.free(dir) ?? std.u64.MAX, tail_len,
+            g: Gauges {
+                jobs: 0, live_bytes: 0, wal_bytes, free_bytes: 0, records: 0, refused_full: 0, compactions: 0,
+                commits: 0, commit_ns: 0, commit_buckets: [0; 10],
+            },
         }),
         io: std.sync.Mutex.new(durq.log.Writer {
             dir: dir.clone(), lock, tail, tail_len, wal_bytes, segment_bytes: cfg.segment_bytes, canary: cfg.canary,
@@ -84,23 +132,47 @@ priv fn broken(mut s: Mem) -> QueueFailed {
 priv fn stage(mut s: Mem, log: Vec<durq.core.Record>) -> u64 {
     for r in log { durq.log.encode(mut s.batch, r) }
     s.batch_records += log.len()
+    s.g.records += log.len()
     s.next_lsn += log.len()
     s.next_lsn
 }
 
-pub fn Queue.submit_enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> Pending<u64>
+/// Whether `more` bytes of new job would leave too little room. What must still fit afterwards: the
+/// open batch, a fresh copy of the tail segment (recovery makes one), and a snapshot of every live job.
+priv fn too_full(s: Mem, cfg: Config, more: u64) -> bool {
+    if s.m.state.live_bytes + more > cfg.max_live_bytes { return true }
+    if cfg.canary is .NoDiskReserve { return false }
+    s.free < needed(s, cfg, more)
+}
+
+priv fn needed(s: Mem, cfg: Config, more: u64) -> u64 {
+    s.tail_len + s.m.state.live_bytes + 3 * (s.batch.len() + more) + cfg.reserve_bytes
+}
+
+/// Free disk space below which new jobs are refused.
+pub fn Queue.space_needed(q: Queue) -> u64 { q.mem.with { s => needed(s, q.cfg, 0) } }
+
+pub fn Queue.submit_enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> Pending<Enqueued>
     needs { Clock } fails { durq.core.Reject, QueueFailed } {
-    if opts.dedupe_key is .Some(_) { fail durq.core.Reject.Unsupported }
     let run_at = opts.run_at ?? Clock.wall_now()
+    let key = opts.dedupe_key ?? ""
     q.mem.with { mut s =>
         check_open(s)?
+        let known = !key.is_empty() && s.m.state.keyed(queue, key) is .Some(_)
+        if !known && too_full(s, q.cfg, payload.len() + queue.len() + key.len() + 128) {
+            s.g.refused_full += 1
+            fail durq.core.Reject.Full
+        }
         let log: Vec<durq.core.Record> = []
-        let out: Result<u64, durq.core.Reject> = try { .Ok(s.m.enqueue(queue, payload, run_at, opts.max_attempts, mut log)?) } catch {
+        let out: Result<(u64, bool), durq.core.Reject> = try {
+            .Ok(s.m.enqueue_once(queue, key, payload, run_at, opts.max_attempts, mut log)?)
+        } catch {
             durq.core.BadRecord { .. } => fail broken(mut s),
             e => .Err(e),
         }
+        // A repeated key waits too: the job it names may not be durable yet.
         let lsn = stage(mut s, log)
-        match move out { .Ok(value) => Pending { value, lsn }, .Err(e) => fail e }
+        match out { .Ok(v) => Pending { value: Enqueued { id: v.0, is_new: v.1 }, lsn }, .Err(e) => fail e }
     }
 }
 
@@ -160,6 +232,49 @@ pub fn Queue.submit_extend(q: Queue, t: durq.core.Token, by_ns: u64) -> Pending<
     }
 }
 
+/// Gives a dead job `attempts` more tries.
+pub fn Queue.submit_revive(q: Queue, id: u64, attempts: u32) -> Pending<()>
+    needs { Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let now = read_clock(q.cfg.canary)
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        let out: Result<(), durq.core.Reject> = try { .Ok(s.m.revive(id, attempts, now, mut log)?) } catch {
+            durq.core.BadRecord { .. } => fail broken(mut s),
+            e => .Err(e),
+        }
+        let lsn = stage(mut s, log)
+        match move out { .Ok(value) => Pending { value, lsn }, .Err(e) => fail e }
+    }
+}
+
+/// Deletes a ready or dead job.
+pub fn Queue.submit_drop(q: Queue, id: u64) -> Pending<()>
+    needs { Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let now = read_clock(q.cfg.canary)
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        let out: Result<(), durq.core.Reject> = try { .Ok(s.m.drop_job(id, now, mut log)?) } catch {
+            durq.core.BadRecord { .. } => fail broken(mut s),
+            e => .Err(e),
+        }
+        let lsn = stage(mut s, log)
+        match move out { .Ok(value) => Pending { value, lsn }, .Err(e) => fail e }
+    }
+}
+
+/// Ends the leases that have run out. Every request does this first; an idle queue needs it done.
+pub fn Queue.submit_sweep(q: Queue) -> u64 needs { Clock, Random } fails { QueueFailed } {
+    let now = read_clock(q.cfg.canary)
+    q.mem.with { mut s =>
+        check_open(s)?
+        let log: Vec<durq.core.Record> = []
+        s.m.sweep(now, mut log) catch { durq.core.BadRecord { .. } => fail broken(mut s) }
+        stage(mut s, log)
+    }
+}
+
 // ---- Committing ----
 
 priv struct Work { priv bytes: Vec<u8>, priv first: u64, priv next: u64, priv snapshot: Option<Vec<u8>> }
@@ -170,7 +285,11 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
     let work: Option<Work> = q.mem.with { mut s =>
         if s.failed is .Some(_) { .None } else {
             let limit = std.num.max(q.cfg.compact_min_bytes, s.m.state.live_bytes * q.cfg.compact_ratio)
-            let due = force || w.wal_bytes + s.batch.len() > limit
+            // With the disk filling up, compact as soon as it would win back a useful amount.
+            let tight = too_full(s, q.cfg, 0) && w.wal_bytes > s.m.state.live_bytes * 2 + q.cfg.compact_min_bytes / 4
+            // A compaction that runs out of space would fail the queue, so never start one that may not fit.
+            let fits = q.cfg.canary is .NoDiskReserve || s.free >= s.m.state.live_bytes + 2 * s.batch.len() + 4096
+            let due = fits && (force || tight || w.wal_bytes + s.batch.len() > limit)
             // Taken under the same lock as the batch, so it covers exactly the records before `next`.
             let snapshot: Option<Vec<u8>> = if due { .Some(durq.log.encode_snapshot(s.m.state, s.next_lsn)) } else { .None }
             let first = s.next_lsn - s.batch_records
@@ -182,7 +301,12 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
     try {
         if job.bytes.len() > 0 { w.write(job.bytes, job.first)? }
         q.mem.with { mut s => s.durable = job.next }
-        if job.snapshot is .Some(snap) && w.tail_len > durq.log.SEGMENT_HEAD { w.compact(snap, job.next)? }
+        if job.snapshot is .Some(snap) && w.tail_len > durq.log.SEGMENT_HEAD {
+            w.compact(snap, job.next)?
+            q.mem.with { mut s => s.g.compactions += 1 }
+        }
+        let free = Disk.free(w.dir) ?? std.u64.MAX
+        q.mem.with { mut s => s.free = free; s.tail_len = w.tail_len; s.g.wal_bytes = w.wal_bytes }
     } catch {
         e => {
             q.mem.with { mut s => s.failed = .Some("$e") }
@@ -212,16 +336,66 @@ pub fn Queue.is_durable(q: Queue, lsn: u64) -> bool fails { QueueFailed } {
 /// Why the queue failed, if it has.
 pub fn Queue.failure(q: Queue) -> Option<str> { q.mem.with { s => s.failed.clone() } }
 
+priv enum Role { Done, Lead, Follow(std.sync.Shared<std.sync.WaitFlag>) }
+
 /// Blocks until every record before `lsn` is durable, leading a commit if nobody else is.
 pub fn Queue.wait(q: Queue, lsn: u64) needs { Disk, Clock } fails { QueueFailed } {
-    while !q.is_durable(lsn)? {
-        q.io.with { mut w =>
-            // The previous leader may have written our records while we waited for the lock.
-            if !q.is_durable(lsn)? {
-                gather(q)
-                commit_held(q, mut w, false)?
+    loop {
+        let role: Role = q.mem.with { mut s =>
+            if s.durable >= lsn { Role.Done }
+            else if s.failed is .Some(_) { fail QueueFailed {} }
+            else if !s.leading { s.leading = true; Role.Lead }
+            else {
+                let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+                s.waiters.push_linear(Waiter { lsn, flag: flag.share() })
+                Role.Follow(move flag)
             }
         }
+        match move role {
+            .Done => return,
+            .Lead => lead(q),
+            .Follow(flag) => {
+                while !std.sync.Shared.with(flag, { f => f.wait_timeout(60000000000) }) {}
+                drop_flag(move flag)
+            },
+        }
+    }
+}
+
+priv fn drop_flag(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with(move f) { move w => std.sync.WaitFlag.close(move w) }
+}
+
+/// Commits once, then wakes everyone it settled and one more to lead the next batch. A newcomer may
+/// take the lead first. That is fine: its commit covers everything staged before it.
+priv fn lead(q: Queue) needs { Disk, Clock } {
+    gather(q)
+    let began = Clock.mono_now()
+    // A failure is recorded in the queue, where everyone woken below will find it.
+    let _: Result<(), QueueFailed> = q.io.with { mut w => try commit_held(q, mut w, false) }
+    let took = Clock.mono_now() - began
+    let wake: Vec<Waiter> = q.mem.with { mut s =>
+        s.g.commits += 1
+        s.g.commit_ns += took
+        let b: u64 = 0
+        while b < COMMIT_BUCKETS_US.len() && took > COMMIT_BUCKETS_US[b] * 1000 { b += 1 }
+        s.g.commit_buckets[b] += 1
+        s.leading = false
+        let over = s.failed is .Some(_)
+        let wake = Vec.new_linear<Waiter>()
+        let heir = false
+        let all = std.mem.replace(mut s.waiters, Vec.new_linear<Waiter>())
+        Vec.drain_with(move all) { move x =>
+            if over || x.lsn <= s.durable { wake.push_linear(move x) }
+            else if !heir { heir = true; wake.push_linear(move x) }
+            else { s.waiters.push_linear(move x) }
+        }
+        move wake
+    }
+    Vec.drain_with(move wake) { move x =>
+        let Waiter { lsn: _, flag } = move x
+        std.sync.Shared.with(flag) { f => f.notify_all() }
+        drop_flag(move flag)
     }
 }
 
@@ -233,9 +407,24 @@ priv fn gather(q: Queue) needs { Clock } {
     while q.mem.with({ s => s.batch_records }) < q.cfg.batch_records && Clock.mono_now() < until { Clock.sleep(slice) }
 }
 
+/// Housekeeping for a queue that may be idle: ends leases that ran out and notices freed disk space.
+/// Call it about once a second.
+pub fn Queue.tick(q: Queue) needs { Disk, Clock, Random } fails { QueueFailed } {
+    let lsn = q.submit_sweep()?
+    q.wait(lsn)?
+    q.refresh_free()
+}
+
+/// Looks again at how much disk space is free. Every commit does this too.
+pub fn Queue.refresh_free(q: Queue) needs { Disk } {
+    let dir = q.io.with { mut w => w.dir.clone() }
+    let free = Disk.free(dir) ?? std.u64.MAX
+    q.mem.with { mut s => s.free = free }
+}
+
 // ---- Blocking calls ----
 
-pub fn Queue.enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> u64
+pub fn Queue.enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> Enqueued
     needs { Disk, Clock } fails { durq.core.Reject, QueueFailed } {
     let p = q.submit_enqueue(queue, payload, opts)?
     q.wait(p.lsn)?
@@ -270,6 +459,36 @@ pub fn Queue.extend(q: Queue, t: durq.core.Token, by_ns: u64)
     move p.value
 }
 
+pub fn Queue.revive(q: Queue, id: u64, attempts: u32)
+    needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let p = q.submit_revive(id, attempts)?
+    q.wait(p.lsn)?
+    move p.value
+}
+
+pub fn Queue.drop_job(q: Queue, id: u64)
+    needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
+    let p = q.submit_drop(id)?
+    q.wait(p.lsn)?
+    move p.value
+}
+
+/// Every queue that has held a job, by name, with its counts.
+pub fn Queue.queues(q: Queue) -> Vec<(str, durq.core.Stats)> fails { QueueFailed } {
+    let (failed, out) = q.mem.with { s =>
+        let names = s.m.state.lanes.keys()
+        names.sort()
+        (s.failed is .Some(_), [(n.clone(), s.m.stats(n)) for n in names])
+    }
+    if failed { fail QueueFailed {} }
+    move out
+}
+
+/// Works on a failed queue too, so that the failure can be seen.
+pub fn Queue.gauges(q: Queue) -> Gauges {
+    q.mem.with { s => Gauges { jobs: s.m.state.jobs.len(), live_bytes: s.m.state.live_bytes, free_bytes: s.free, ..s.g } }
+}
+
 /// Counts as of now, including changes not yet durable.
 pub fn Queue.stats(q: Queue, queue: str) -> durq.core.Stats fails { QueueFailed } {
     let (failed, out) = q.mem.with { s => (s.failed is .Some(_), s.m.stats(queue)) }
@@ -277,9 +496,9 @@ pub fn Queue.stats(q: Queue, queue: str) -> durq.core.Stats fails { QueueFailed 
     out
 }
 
-/// Up to `limit` dead jobs, lowest id first.
-pub fn Queue.dead(q: Queue, queue: str, limit: u64) -> Vec<durq.core.Job> fails { QueueFailed } {
-    let (failed, out) = q.mem.with { s => (s.failed is .Some(_), s.m.state.dead_in(queue, limit)) }
+/// Up to `limit` dead jobs, lowest id first, starting after id `after`.
+pub fn Queue.dead(q: Queue, queue: str, after: u64, limit: u64) -> Vec<durq.core.Job> fails { QueueFailed } {
+    let (failed, out) = q.mem.with { s => (s.failed is .Some(_), s.m.state.dead_in(queue, after, limit)) }
     if failed { fail QueueFailed {} }
     move out
 }
@@ -294,7 +513,8 @@ pub fn Queue.close(move q: Queue) needs { Disk } fails { QueueFailed } {
 /// Drops the queue without writing anything, as a crash would.
 pub fn Queue.abandon(move q: Queue) needs { Disk } {
     let Queue { mem, io, .. } = move q
-    let _ = std.sync.Mutex.into_inner(move mem)
+    let Mem { waiters, .. } = std.sync.Mutex.into_inner(move mem)
+    Vec.drain_with(move waiters) { move x => let Waiter { lsn: _, flag } = move x; drop_flag(move flag) }
     let w = std.sync.Mutex.into_inner(move io)
     Disk.close(w.tail)
     Disk.close(w.lock)

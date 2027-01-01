@@ -65,11 +65,15 @@ pub fn inspect(dir: str, list_records: bool) -> Report needs { durq.Disk } fails
 
 pub fn describe(r: durq.core.Record) -> str {
     match r {
-        .Enqueue { id, queue, payload, run_at, max_attempts } =>
-            "enqueue job $id on $queue, ${payload.len()} bytes, run_at $run_at, max_attempts $max_attempts",
+        .Enqueue { id, queue, payload, run_at, max_attempts, key } => {
+            let named = if key.is_empty() { "" } else { ", key $key" }
+            "enqueue job $id on $queue, ${payload.len()} bytes, run_at $run_at, max_attempts $max_attempts$named"
+        },
         .Lease { id, attempt } => "lease   job $id attempt $attempt",
         .Ack { id, attempt } => "ack     job $id attempt $attempt",
         .Nack { id, attempt, run_at } => "nack    job $id attempt $attempt, run_at $run_at",
         .Dead { id, attempt } => "dead    job $id attempt $attempt",
+        .Revive { id, attempts, run_at } => "revive  job $id for $attempts more attempts, run_at $run_at",
+        .Drop { id, .. } => "drop    job $id",
     }
 }

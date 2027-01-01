@@ -11,10 +11,15 @@ pub const T_LEASE: u8 = 2
 pub const T_ACK: u8 = 3
 pub const T_NACK: u8 = 4
 pub const T_DEAD: u8 = 5
+/// An `Enqueue` with a key. Separate, so logs from before keys existed still read.
+pub const T_ENQUEUE_KEYED: u8 = 6
+pub const T_REVIVE: u8 = 7
+pub const T_DROP: u8 = 8
 /// Snapshot-only frames.
 pub const T_SNAP_HEAD: u8 = 16
 pub const T_SNAP_DONE: u8 = 17
 pub const T_SNAP_JOB: u8 = 18
+pub const T_SNAP_JOB_KEYED: u8 = 19
 
 /// The bytes don't form what they should.
 @derive(Copy, Eq, Show)
@@ -42,13 +47,14 @@ pub fn put_bytes(mut out: Vec<u8>, b: [u8]) {
 
 pub fn encode(mut out: Vec<u8>, r: durq.core.Record) {
     let at = match r {
-        .Enqueue { id, queue, payload, run_at, max_attempts } => {
-            let at = begin(mut out, T_ENQUEUE)
+        .Enqueue { id, queue, payload, run_at, max_attempts, key } => {
+            let at = begin(mut out, if key.is_empty() { T_ENQUEUE } else { T_ENQUEUE_KEYED })
             out.push_u64_le(id)
             out.push_u64_le(run_at.to_u64())
             out.push_u32_le(max_attempts)
             put_bytes(mut out, std.bytes.of_str(queue))
             put_bytes(mut out, payload)
+            if !key.is_empty() { put_bytes(mut out, std.bytes.of_str(key)) }
             at
         },
         .Lease { id, attempt } => short(mut out, T_LEASE, id, attempt),
@@ -59,6 +65,12 @@ pub fn encode(mut out: Vec<u8>, r: durq.core.Record) {
             at
         },
         .Dead { id, attempt } => short(mut out, T_DEAD, id, attempt),
+        .Revive { id, attempts, run_at } => {
+            let at = short(mut out, T_REVIVE, id, attempts)
+            out.push_u64_le(run_at.to_u64())
+            at
+        },
+        .Drop { id, attempt } => short(mut out, T_DROP, id, attempt),
     }
     seal(mut out, at)
 }
@@ -118,11 +130,13 @@ pub fn decode(b: [u8], f: Frame) -> durq.core.Record fails { Torn } {
     let r = Fields.of(f)
     let id = r.u64(b)?
     let out = match f.kind {
-        T_ENQUEUE => {
+        T_ENQUEUE | T_ENQUEUE_KEYED => {
             let run_at = r.u64(b)?.to_i64()
             let max_attempts = r.u32(b)?
             let queue = r.text(b)?
-            durq.core.Record.Enqueue { id, queue, payload: r.bytes(b)?, run_at, max_attempts }
+            let payload = r.bytes(b)?
+            let key = if f.kind == T_ENQUEUE_KEYED { r.text(b)? } else { "" }
+            durq.core.Record.Enqueue { id, queue, payload, run_at, max_attempts, key }
         },
         T_LEASE => durq.core.Record.Lease { id, attempt: r.u32(b)? },
         T_ACK => durq.core.Record.Ack { id, attempt: r.u32(b)? },
@@ -131,6 +145,11 @@ pub fn decode(b: [u8], f: Frame) -> durq.core.Record fails { Torn } {
             durq.core.Record.Nack { id, attempt, run_at: r.u64(b)?.to_i64() }
         },
         T_DEAD => durq.core.Record.Dead { id, attempt: r.u32(b)? },
+        T_REVIVE => {
+            let attempts = r.u32(b)?
+            durq.core.Record.Revive { id, attempts, run_at: r.u64(b)?.to_i64() }
+        },
+        T_DROP => durq.core.Record.Drop { id, attempt: r.u32(b)? },
         _ => fail Torn { at: f.body },
     }
     if r.at != r.end { fail Torn { at: r.at } }

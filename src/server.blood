@@ -3,7 +3,7 @@
 namespace durq
 
 @derive(std.Json)
-pub struct NewJob { pub payload: str, pub run_at_ms: Option<i64> = .None, pub max_attempts: u32 = 5 }
+pub struct NewJob { pub payload: str, pub run_at_ms: Option<i64> = .None, pub max_attempts: u32 = 5, pub key: Option<str> = .None }
 @derive(std.Json)
 pub struct JobId { pub id: u64 }
 @derive(std.Json)
@@ -19,6 +19,14 @@ pub struct NackReq { pub attempt: u32, pub retry_ms: Option<u64> = .None }
 @derive(std.Json)
 pub struct ExtendReq { pub attempt: u32, pub by_ms: u64 }
 @derive(std.Json)
+pub struct RetryReq { pub attempts: u32 = 5 }
+@derive(std.Json)
+pub struct NamedStats { pub name: str, pub ready: u64, pub leased: u64, pub dead: u64, pub done: u64 }
+@derive(std.Json)
+pub struct QueueList { pub queues: Vec<NamedStats> }
+@derive(std.Json)
+pub struct Health { pub status: str }
+@derive(std.Json)
 pub struct QueueStats { pub ready: u64, pub leased: u64, pub dead: u64, pub done: u64 }
 
 /// Keeps one answer under the response limit even if every job is as large as allowed.
@@ -33,6 +41,11 @@ priv const NACK: u32 = 4
 priv const EXTEND: u32 = 5
 priv const STATS: u32 = 6
 priv const DEAD: u32 = 7
+priv const RETRY: u32 = 8
+priv const DELETE: u32 = 9
+priv const LIST: u32 = 10
+priv const HEALTH: u32 = 11
+priv const METRICS: u32 = 12
 
 pub struct ServeError { pub why: str }
 
@@ -48,6 +61,11 @@ priv layer Routes: http.Exchange {
         b.add_with_plan(.Post, "/jobs/{id}/extend", EXTEND, plan)?
         b.add_with_plan(.Get, "/queues/{q}/stats", STATS, plan)?
         b.add_with_plan(.Get, "/queues/{q}/dead", DEAD, plan)?
+        b.add_with_plan(.Get, "/queues", LIST, plan)?
+        b.add_with_plan(.Post, "/jobs/{id}/retry", RETRY, plan)?
+        b.add_with_plan(.Delete, "/jobs/{id}", DELETE, plan)?
+        b.add_with_plan(.Get, "/healthz", HEALTH, plan)?
+        b.add_with_plan(.Get, "/metrics", METRICS, plan)?
     }
     fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(http.Response.status_json(if meta.match_status == 0 { 404 } else { meta.match_status }))
@@ -64,14 +82,28 @@ priv layer Handler(h: Handle): http.WorkerHandler needs { Disk, Clock, Random } 
 }
 
 priv fn answer(q: Queue, route: u32, req: http.Request) -> http.Response needs { Disk, Clock, Random } {
+    if !trusted(req) { return http.Response.error_json(403, "forbidden", "requests from web pages are refused") }
     try { act(q, route, req)? } catch {
         BadRequest { why } => http.Response.error_json(400, "bad_request", why),
         durq.core.Reject.StaleLease => http.Response.error_json(409, "stale_lease", "another delivery of this job has started, or it is finished"),
-        durq.core.Reject.TooLarge => http.Response.error_json(413, "too_large", "queue names are at most 128 bytes and payloads 1 MiB"),
-        durq.core.Reject.BadAttempts => http.Response.error_json(400, "bad_request", "max_attempts must be at least 1"),
-        durq.core.Reject.Unsupported => http.Response.error_json(400, "unsupported", "not implemented"),
-        QueueFailed {} => http.Response.error_json(503, "queue_failed", "the disk failed; restart the server"),
+        durq.core.Reject.TooLarge => http.Response.error_json(413, "too_large", "queue names are at most 128 bytes, keys 256 bytes and payloads 1 MiB"),
+        durq.core.Reject.BadAttempts => http.Response.error_json(400, "bad_request", "attempts must be at least 1"),
+        durq.core.Reject.NoJob => http.Response.error_json(404, "no_job", "no such job, or it is finished"),
+        durq.core.Reject.Busy => http.Response.error_json(409, "leased", "the job is leased"),
+        durq.core.Reject.NotDead => http.Response.error_json(409, "not_dead", "only a dead job can be retried"),
+        durq.core.Reject.Full => http.Response.error_json(507, "full", "no room for new jobs; finish or delete some, or free disk space"),
+        QueueFailed {} => http.Response.error_json(503, "queue_failed", "the disk failed and the server is stopping"),
     }
+}
+
+/// There is no authentication, so a web page open on this machine must not be able to use the queue.
+/// Browsers send `Origin` on such requests. A page that points its own domain at 127.0.0.1 gives
+/// itself away in `Host`.
+priv fn trusted(req: http.Request) -> bool {
+    if req.header("Origin") is .Some(_) { return false }
+    let host = req.header("Host") ?? ""
+    for name in ["127.0.0.1", "localhost", "[::1]"] { if host == name || host.starts_with("$name:") { return true } }
+    false
 }
 
 /// An empty body stands for `{}`.
@@ -95,7 +127,8 @@ priv fn act(q: Queue, route: u32, req: http.Request) -> http.Response
             .Some(ms) => .Some(std.num.clamp(ms, -9000000000000, 9000000000000) * 1000000),
             .None => .None,
         }
-        return http.Response.json(201, JobId { id: q.enqueue(name, payload, EnqueueOpts { run_at, max_attempts: b.max_attempts })? })
+        let added = q.enqueue(name, payload, EnqueueOpts { run_at, max_attempts: b.max_attempts, dedupe_key: b.key })?
+        return http.Response.json(if added.is_new { 201 } else { 200 }, JobId { id: added.id })
     }
     if route == LEASE {
         let b: LeaseReq = body(req)?
@@ -109,11 +142,22 @@ priv fn act(q: Queue, route: u32, req: http.Request) -> http.Response
         return http.Response.json(200, QueueStats { ready: s.ready, leased: s.leased, dead: s.dead, done: s.done })
     }
     if route == DEAD {
-        let got = q.dead(name, MAX_JOBS)?
+        let after = number_in(req.query(), "after=")
+        let got = q.dead(name, after, MAX_JOBS)?
         return http.Response.json(200, LeasedJobs {
             jobs: [LeasedJob { id: j.id, attempt: j.attempt, payload: std.enc.base64_str(j.payload, .Standard) } for j in got],
         })
     }
+    if route == LIST {
+        return http.Response.json(200, QueueList {
+            queues: [NamedStats { name: n.0.clone(), ready: n.1.ready, leased: n.1.leased, dead: n.1.dead, done: n.1.done } for n in q.queues()?],
+        })
+    }
+    if route == HEALTH {
+        if q.failure() is .Some(_) { fail QueueFailed {} }
+        return http.Response.json(200, Health { status: "ok" })
+    }
+    if route == METRICS { return http.Response.text(200, metrics(q)) }
     let id = std.num.parse_u64(name) catch { _ => fail BadRequest { why: "job ids are numbers" } }
     if route == ACK {
         let b: AckReq = body(req)?
@@ -122,6 +166,11 @@ priv fn act(q: Queue, route: u32, req: http.Request) -> http.Response
         let b: NackReq = body(req)?
         let retry: Option<u64> = match b.retry_ms { .Some(ms) => .Some(ms_to_ns(ms)), .None => .None }
         q.nack(durq.core.Token { id, attempt: b.attempt }, retry)?
+    } else if route == RETRY {
+        let b: RetryReq = body(req)?
+        q.revive(id, b.attempts)?
+    } else if route == DELETE {
+        q.drop_job(id)?
     } else {
         let b: ExtendReq = body(req)?
         q.extend(durq.core.Token { id, attempt: b.attempt }, ms_to_ns(b.by_ms))?
@@ -129,17 +178,82 @@ priv fn act(q: Queue, route: u32, req: http.Request) -> http.Response
     http.Response.no_content()
 }
 
+/// The number after `name` in a query string, or 0.
+priv fn number_in(query: [u8], name: str) -> u64 {
+    let text: Option<str> = match (try std.bytes.to_str(query)) { .Ok(t) => .Some(t.clone()), .Err(_) => .None }
+    for part in (text ?? "").split("&") {
+        if part.starts_with(name) { return std.num.parse_u64(part[name.len()..part.len()].clone()) ?? 0 }
+    }
+    0
+}
+
+/// Prometheus text format.
+priv fn metrics(q: Queue) -> str {
+    let g = q.gauges()
+    let out = ""
+    let up: u64 = if q.failure() is .Some(_) { 0 } else { 1 }
+    for m in [
+        ("durq_up", "gauge", "1 unless the disk has failed", up),
+        ("durq_jobs", "gauge", "jobs not yet finished", g.jobs),
+        ("durq_live_bytes", "gauge", "approximate size of those jobs", g.live_bytes),
+        ("durq_wal_bytes", "gauge", "size of the log", g.wal_bytes),
+        ("durq_disk_free_bytes", "gauge", "free space on the log's disk", g.free_bytes),
+        ("durq_records_total", "counter", "log records written", g.records),
+        ("durq_refused_full_total", "counter", "new jobs refused for lack of room", g.refused_full),
+        ("durq_compactions_total", "counter", "snapshots written", g.compactions),
+    ] { out.push("# HELP ${m.0} ${m.2}\n# TYPE ${m.0} ${m.1}\n${m.0} ${m.3}\n") }
+    out.push("# HELP durq_commit_seconds time to write and sync one batch\n# TYPE durq_commit_seconds histogram\n")
+    let sum: u64 = 0
+    for i in 0..COMMIT_BUCKETS_US.len() {
+        sum += g.commit_buckets[i]
+        out.push("durq_commit_seconds_bucket{le=\"${seconds(COMMIT_BUCKETS_US[i] * 1000)}\"} $sum\n")
+    }
+    out.push("durq_commit_seconds_bucket{le=\"+Inf\"} ${g.commits}\ndurq_commit_seconds_sum ${seconds(g.commit_ns)}\ndurq_commit_seconds_count ${g.commits}\n")
+    out.push("# HELP durq_queue_jobs jobs by queue and state\n# TYPE durq_queue_jobs gauge\n")
+    let all: Vec<(str, durq.core.Stats)> = q.queues() ?? []
+    for n in all {
+        let name = label(n.0)
+        for s in [("ready", n.1.ready), ("leased", n.1.leased), ("dead", n.1.dead)] {
+            out.push("durq_queue_jobs{queue=\"$name\",state=\"${s.0}\"} ${s.1}\n")
+        }
+    }
+    out.push("# HELP durq_queue_done_total jobs finished\n# TYPE durq_queue_done_total counter\n")
+    for n in all { out.push("durq_queue_done_total{queue=\"${label(n.0)}\"} ${n.1.done}\n") }
+    out
+}
+
+priv fn seconds(ns: u64) -> str {
+    let frac = ""
+    std.text.push_u64_pad_start(mut frac, ns % 1000000000, 9, std.text.Char('0'))
+    "${ns / 1000000000}.$frac"
+}
+
+priv fn label(name: str) -> str { name.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") }
+
+/// Ticks the queue once a second and stops the server if the queue has failed, so that whatever
+/// supervises it can start it again.
+priv fn tend(h: Handle, server: http.ServerHandle, stop: std.sync.WaitFlag) needs { Disk, Clock, Random } {
+    while !stop.wait_timeout(1000000000) {
+        let ok = std.sync.Shared.with(h.q) { q => (try q.tick()) is .Ok(_) }
+        if !ok { server.shutdown(); return }
+    }
+}
+
 /// Serves `dir` until SIGINT or SIGTERM, then finishes the requests in hand and closes the queue.
 pub fn serve(dir: str, port: u16, workers: u64, move cfg: Config) -> u8
     needs { Disk, Clock, Random, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
     fails { ServeError, IoError, durq.log.Corrupt, QueueFailed } {
     let h = Handle { q: std.sync.Shared.new(Queue.open(dir, move cfg)?) }
+    let g = std.sync.Shared.with(h.q) { q => q.gauges() }
+    std.sys.Stdio.eprintln("durq: opened $dir with ${g.jobs} jobs, ${g.live_bytes} bytes live, ${g.wal_bytes} bytes of log")
     let ended = run_server(h, port, workers)
+    let failure = std.sync.Shared.with(h.q) { q => q.failure() }
     let Handle { q } = move h
     let closed: Option<QueueFailed> = .None
     std.sync.Shared.release_with(move q) { move q =>
         if (try q.close()) is .Err(e) { closed = .Some(e) }
     }
+    if failure is .Some(why) { fail ServeError { why: "stopped because the disk failed: $why" } }
     if ended is .Some(why) { fail ServeError { why: why.clone() } }
     if closed is .Some(e) { fail e }
     0
@@ -161,7 +275,9 @@ priv fn run_server(h: Handle, port: u16, workers: u64) -> Option<str>
         std.sys.Stdio.eprintln("durq: serving http://127.0.0.1:${srv.port()} with $n workers")
         provide { http.SseHub.None, Handler(h) } {
             scope {
+                let stop = std.sync.WaitFlag.new()
                 let running = fork { pool.run() }
+                let tending = fork { tend(h, handle, stop) }
                 defer pool.close()
                 let ended: Option<str> = provide { http.WorkerLane.FromPool(pool), tls.Disabled, Routes, http.Ticker.None, http.PipeLane.None } {
                     try { srv.run_on_signals(signals)?; .None } catch {
@@ -169,8 +285,11 @@ priv fn run_server(h: Handle, port: u16, workers: u64) -> Option<str>
                         _ => .Some("two routes conflict"),
                     }
                 }
+                stop.notify_all()
                 pool.close()
                 running.join_ok()
+                tending.join_ok()
+                std.sync.WaitFlag.close(move stop)
                 ended
             }
         }

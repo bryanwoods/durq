@@ -8,7 +8,19 @@ namespace durq.core
 pub struct Now { pub mono: u64, pub wall: i64, pub random: u64 }
 
 @derive(Copy, Eq, Show)
-pub enum Reject { StaleLease, TooLarge, BadAttempts, Unsupported }
+pub enum Reject {
+    StaleLease,
+    TooLarge,
+    BadAttempts,
+    /// No such job, or it is finished.
+    NoJob,
+    /// The job is leased, so it cannot be deleted.
+    Busy,
+    /// Only a dead job can be retried.
+    NotDead,
+    /// The disk or the live-data limit is too close. Leasing and finishing jobs still works.
+    Full,
+}
 
 @derive(Eq)
 pub struct Lease { pub token: Token, pub payload: Vec<u8> }
@@ -26,6 +38,7 @@ pub enum Canary {
     SkipMiddleCorruption,
     WallClockLeases,
     TrustPageCache,
+    NoDiskReserve,
 }
 
 pub struct Machine { pub state: State, pub canary: Canary }
@@ -59,11 +72,20 @@ pub fn Machine.sweep(mut m: Machine, now: Now, mut log: Vec<Record>) fails { Bad
 pub fn Machine.enqueue(
     mut m: Machine, queue: str, payload: [u8], run_at: i64, max_attempts: u32, mut log: Vec<Record>,
 ) -> u64 fails { Reject, BadRecord } {
-    if queue.len() > MAX_QUEUE_NAME || payload.len() > MAX_PAYLOAD { fail Reject.TooLarge }
+    m.enqueue_once(queue, "", payload, run_at, max_attempts, mut log)?.0
+}
+
+/// Like `enqueue`, unless a job named `key` already exists in `queue`: then that job's id comes back
+/// with `false`, and nothing changes.
+pub fn Machine.enqueue_once(
+    mut m: Machine, queue: str, key: str, payload: [u8], run_at: i64, max_attempts: u32, mut log: Vec<Record>,
+) -> (u64, bool) fails { Reject, BadRecord } {
+    if queue.len() > MAX_QUEUE_NAME || key.len() > MAX_KEY || payload.len() > MAX_PAYLOAD { fail Reject.TooLarge }
     if max_attempts == 0 { fail Reject.BadAttempts }
+    if !key.is_empty() && m.state.keyed(queue, key) is .Some(old) { return (old, false) }
     let id = m.state.next_id
-    emit(mut m, .Enqueue { id, queue: queue.clone(), payload: payload.to_vec(), run_at, max_attempts }, mut log)?
-    id
+    emit(mut m, .Enqueue { id, queue: queue.clone(), payload: payload.to_vec(), run_at, max_attempts, key: key.clone() }, mut log)?
+    (id, true)
 }
 
 /// Leases up to `max` due jobs, earliest `run_at` first and then by id (G6).
@@ -114,6 +136,24 @@ pub fn Machine.extend(mut m: Machine, t: Token, by: u64, now: Now, mut log: Vec<
     let .Some(j) = m.state.jobs.get_view(t.id) else { fail BadRecord { id: t.id } }
     let at = if by > std.u64.MAX - j.deadline { std.u64.MAX } else { j.deadline + by }
     m.state.set_deadline(t.id, at)
+}
+
+/// Gives a dead job `attempts` more tries, starting now.
+pub fn Machine.revive(mut m: Machine, id: u64, attempts: u32, now: Now, mut log: Vec<Record>) fails { Reject, BadRecord } {
+    m.sweep(now, mut log)?
+    let .Some(j) = m.state.jobs.get_view(id) else { fail Reject.NoJob }
+    if !(j.phase is .Dead) { fail Reject.NotDead }
+    if attempts == 0 || attempts > std.u32.MAX - j.attempt { fail Reject.BadAttempts }
+    emit(mut m, .Revive { id, attempts, run_at: now.wall }, mut log)?
+}
+
+/// Deletes a job that is ready or dead.
+pub fn Machine.drop_job(mut m: Machine, id: u64, now: Now, mut log: Vec<Record>) fails { Reject, BadRecord } {
+    m.sweep(now, mut log)?
+    let .Some(j) = m.state.jobs.get_view(id) else { fail Reject.NoJob }
+    if j.phase is .Leased { fail Reject.Busy }
+    let attempt = j.attempt
+    emit(mut m, .Drop { id, attempt }, mut log)?
 }
 
 pub fn Machine.stats(m: Machine, queue: str) -> Stats {

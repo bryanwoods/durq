@@ -3,7 +3,12 @@
 namespace durq.sim
 
 pub enum Action {
-    Enqueue { queue: u64, size: u64, delay_s: u64, max_attempts: u32 },
+    Enqueue { queue: u64, key: u64, size: u64, delay_s: u64, max_attempts: u32 },
+    Revive { pick: u64, attempts: u32 },
+    Drop { pick: u64 },
+    Tick,
+    /// Something else on the disk takes or frees space.
+    Resize { extra: u64 },
     Lease { worker: u64, queue: u64, max: u64, for_s: u64 },
     Ack { worker: u64, pick: u64 },
     Nack { worker: u64, pick: u64, delay_s: Option<u64> },
@@ -25,7 +30,14 @@ pub enum Action {
 impl std.Show for Action {
     fn show(a: Action, mut out: str) {
         let text = match a {
-            .Enqueue { queue, size, delay_s, max_attempts } => "enqueue on q$queue, $size bytes, due in $delay_s s, $max_attempts attempts",
+            .Enqueue { queue, key, size, delay_s, max_attempts } => {
+                let named = if key == 0 { "" } else { ", key k$key" }
+                "enqueue on q$queue, $size bytes, due in $delay_s s, $max_attempts attempts$named"
+            },
+            .Revive { attempts, .. } => "a dead job gets $attempts more attempts",
+            .Drop { .. } => "a job is deleted",
+            .Tick => "tick",
+            .Resize { .. } => "the free disk space changes",
             .Lease { worker, queue, max, for_s } => "worker $worker leases up to $max from q$queue for $for_s s",
             .Ack { worker, .. } => "worker $worker acks",
             .Nack { worker, delay_s, .. } => match delay_s {
@@ -56,6 +68,8 @@ pub struct Climate {
     pub commit: u64,
     pub segment_bytes: u64,
     pub compact_min_bytes: u64,
+    /// Whether the disk is small enough to fill up.
+    pub small_disk: bool,
 }
 
 pub fn Climate.of(seed: u64) -> Climate {
@@ -68,6 +82,7 @@ pub fn Climate.of(seed: u64) -> Climate {
         commit: [600u64, 2000, 5000][r.pick(3)],
         segment_bytes: 300 + r.pick(4000),
         compact_min_bytes: 500 + r.pick(12000),
+        small_disk: r.pick(3) == 0,
     }
 }
 
@@ -98,10 +113,10 @@ pub fn action(seed: u64, c: Climate, i: u64) -> Action {
     if roll < c.commit { return .Commit }
     let worker = r.pick(4)
     let queue = r.pick(2)
-    let kind = r.pick(40)
+    let kind = r.pick(44)
     match kind {
         k if k < 8 => .Enqueue {
-            queue, size: if r.pick(20) == 0 { r.pick(2000) } else { r.pick(40) },
+            queue, key: if r.pick(3) == 0 { 1 + r.pick(6) } else { 0 }, size: if r.pick(20) == 0 { r.pick(2000) } else { r.pick(40) },
             delay_s: if r.pick(3) == 0 { r.pick(6) } else { 0 }, max_attempts: (1 + r.pick(4)).to_u32(),
         },
         k if k < 17 => .Lease { worker, queue, max: 1 + r.pick(4), for_s: 1 + r.pick(8) },
@@ -109,6 +124,10 @@ pub fn action(seed: u64, c: Climate, i: u64) -> Action {
         30 | 31 => .Nack { worker, pick: r.next(), delay_s: if r.pick(2) == 0 { .Some(r.pick(5)) } else { .None } },
         32 => .Extend { worker, pick: r.next(), by_s: r.pick(6) },
         k if k >= 33 && k < 38 => .Pass { s: if r.pick(30) == 0 { r.pick(900) } else { r.pick(3) } },
+        40 => .Revive { pick: r.next(), attempts: (1 + r.pick(3)).to_u32() },
+        41 => .Drop { pick: r.next() },
+        42 => .Tick,
+        43 => .Resize { extra: r.pick(20000) },
         38 => .WallJump { s: r.pick(61).to_i64() - 30 },
         _ => if r.pick(8) == 0 { .Compact } else { .Commit },
     }
