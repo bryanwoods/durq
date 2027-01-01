@@ -86,15 +86,17 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 
 | Planted bug | Seeds that caught it | Broke, judging by answers only |
 |---|---|---|
-| Answer before the fsync | 200 | I1 |
-| Don't fsync the directory after creating a segment | 198 | I1 |
-| Don't fsync the directory after renaming a snapshot | 87 | I1 |
-| Retry a failed fsync and carry on | 125 | I1 |
+| Answer before the fsync | 199 | I1 |
+| Don't fsync the directory after creating a segment | 189 | I1 |
+| Don't fsync the directory after renaming a snapshot | 67 | I1 |
+| Retry a failed fsync and carry on | 128 | I1 |
 | Accept a stale ack | 200 | I2 |
-| Don't log leases | 200 | I1, I4, I5 |
-| Skip damage in the middle of the log | 96 | I7 |
+| Don't log leases | 200 | I1, I4 |
+| Skip damage in the middle of the log | 144 | I7 |
 | Time leases by the wall clock | 200 | I1, I2, I3, I4, I5 |
-| Truncate the tail in place after a failed fsync | 127 | I1 |
+| Truncate the tail in place after a failed fsync | 124 | I1 |
+| Keep no room free on the disk | 32 | I1, I9 |
+| Trust a bad tail even when later batches follow it | 143 | I7 |
 
 ## Not checked
 
