@@ -212,7 +212,7 @@ Exclusivity applies to the queue's own state. A worker that is paused past its d
 
 **Fail-stop.** After any failed write or fsync, durq stops acknowledging requests and exits. It never retries an fsync. On restart it recovers from the log.
 
-**Corruption is detected, with one exception.** Records carry CRC-32C checksums. If a record that was acknowledged has been damaged, durq refuses to open the log rather than continue without it. The exception is the most recent batch: damage there is indistinguishable from a write torn by a crash, and the batch is discarded. [DESIGN.md](DESIGN.md#files) explains why.
+**Corruption is detected, with one exception.** Records carry CRC-32C checksums. If a record that was acknowledged has been damaged, durq refuses to open the log rather than continue without it. The exception is damage that reaches the end of the newest log segment. An intact batch after the damage shows that it is not a write torn by a crash; when there is none, because garbage or truncation runs to the end of the file, the two look the same and everything from the damage on is discarded. That can be any number of acknowledged batches in that segment, not only the last. [DESIGN.md](DESIGN.md#files) explains why.
 
 ### What does not hold
 

@@ -36,7 +36,7 @@ A new segment's header and name are made durable before any record goes in. So a
 
 Batches are written one at a time, each only after the one before is durable. So only the last batch can be unfinished. If any batch marker follows a bad record, that record had been synced and the disk damaged it. Recovery trims an unfinished last batch and refuses to open for anything else.
 
-**One case cannot be told apart.** If the disk damages the very last batch after it was synced, that looks exactly like an unfinished write, and it is trimmed. Logs from before batches were marked get the older, weaker rule: any bad record in the last segment is trimmed.
+**One case cannot be told apart.** Damage is recognized by an intact batch after it. If the damage reaches the end of the newest segment there is none, and it looks exactly like an unfinished write, so everything from the first bad byte on is trimmed. That may be one batch or many: a garbage sector can cover several, and a file cut short between two batches shows no bad byte at all. Older segments are not affected, because the next one says where they must end. Logs from before batches were marked get an older, weaker rule: any bad record in the last segment is trimmed.
 
 Compaction starts a new segment, writes a snapshot to a temporary file, fsyncs it, renames it, fsyncs the directory, and only then deletes what the snapshot replaces.
 
