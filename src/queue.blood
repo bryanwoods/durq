@@ -339,12 +339,20 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
 
 /// One leader step: writes and syncs everything staged so far.
 pub fn Queue.commit(q: Queue) needs { Disk } fails { QueueFailed } {
-    q.io.with { mut w => commit_held(q, mut w, false)? }
+    commit_outside(q, false)?
 }
 
 /// Commits, then snapshots and drops old segments whatever their size.
 pub fn Queue.compact(q: Queue) needs { Disk } fails { QueueFailed } {
-    q.io.with { mut w => commit_held(q, mut w, true)? }
+    commit_outside(q, true)?
+}
+
+/// A commit by somebody who does not lead. It may settle the record of the caller woken to lead next,
+/// who then just leaves, so wake the others here. If somebody leads already, they will do it.
+priv fn commit_outside(q: Queue, force: bool) needs { Disk } fails { QueueFailed } {
+    let done: Result<(), QueueFailed> = q.io.with { mut w => try commit_held(q, mut w, force) }
+    notify(q.mem.with { mut s => if s.leading { Vec.new_linear<Waiter>() } else { to_wake(mut s) } })
+    if done is .Err(_) { fail QueueFailed {} }
 }
 
 /// Whether everything before `lsn` is durable.
@@ -403,17 +411,26 @@ priv fn lead(q: Queue) needs { Disk, Clock } {
         while b < COMMIT_BUCKETS_US.len() && took > COMMIT_BUCKETS_US[b] * 1000 { b += 1 }
         s.g.commit_buckets[b] += 1
         s.leading = false
-        let over = s.failed is .Some(_)
-        let wake = Vec.new_linear<Waiter>()
-        let heir = false
-        let all = std.mem.replace(mut s.waiters, Vec.new_linear<Waiter>())
-        Vec.drain_with(move all) { move x =>
-            if over || x.lsn <= s.durable { wake.push_linear(move x) }
-            else if !heir { heir = true; wake.push_linear(move x) }
-            else { s.waiters.push_linear(move x) }
-        }
-        move wake
+        to_wake(mut s)
     }
+    notify(move wake)
+}
+
+/// Takes everyone who has an answer, and one more to lead the next batch.
+priv fn to_wake(mut s: Mem) -> Vec<Waiter> {
+    let over = s.failed is .Some(_)
+    let wake = Vec.new_linear<Waiter>()
+    let heir = false
+    let all = std.mem.replace(mut s.waiters, Vec.new_linear<Waiter>())
+    Vec.drain_with(move all) { move x =>
+        if over || x.lsn <= s.durable { wake.push_linear(move x) }
+        else if !heir { heir = true; wake.push_linear(move x) }
+        else { s.waiters.push_linear(move x) }
+    }
+    move wake
+}
+
+priv fn notify(move wake: Vec<Waiter>) {
     Vec.drain_with(move wake) { move x =>
         let Waiter { lsn: _, flag } = move x
         std.sync.Shared.with(flag) { f => f.notify_all() }

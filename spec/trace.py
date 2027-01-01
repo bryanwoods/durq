@@ -229,7 +229,7 @@ LEASES = dict(Queues="{1, 2}", Keys="{0}", MaxAttempts=1, MaxRevives=0, LeaseTim
               MaxPend=0, MaxTries=10**6, Floor="<- FarPast", CanExtend="TRUE", Bug='"none"')
 
 
-COMMIT = dict(Callers="{0, 1, 2, 3}", MaxFaults=1, MaxCrashes=0, Relative="FALSE", Bug='"none"')
+COMMIT = dict(Callers="{0, 1, 2, 3}", MaxFaults=1, MaxCrashes=0, MaxOutside=0, Relative="FALSE", Bug='"none"')
 
 
 def commit_trace(events):

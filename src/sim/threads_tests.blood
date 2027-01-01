@@ -167,3 +167,15 @@ test "histories do not fit a queue that leases twice or forgets keys" {
         }
     }
 }
+
+/// BUGS.md #6: a compaction could settle the record of the thread woken to lead next, which then left
+/// the rest asleep. Without the fix this stops within a few hundred runs.
+@tag("threads")
+@timeout(ms: 60000)
+test "a compaction beside the leader leaves nobody asleep" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for n in 0..1500u64 {
+            let _ = durq.sim.run_threads(durq.sim.ThreadPlan { seed: 10000 + n, threads: 3 + n % 6, fail_after: .Some(n % 14) })?
+        }
+    }
+}

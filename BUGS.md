@@ -70,6 +70,20 @@ The README's system model says a failed fsync may have discarded data, and the s
 
 **Fix:** before recovery deletes anything, it copies the snapshot to a new file and renames that into place, and the room kept free on the disk allows for the copy (`recover` in `src/log/recovery.blood`, `needed` in `src/queue.blood`). A first idea, renaming the snapshot away and back, was wrong: TLC found that a kill between the two renames loses the snapshot. Regression test: "a snapshot whose name may not be durable does not replace the log".
 
+# Found by threads
+
+## 6. A compaction beside the leader could leave callers waiting forever
+
+- **Date:** 2027-01-01
+- **Found by:** the thread tests, which timed out with nobody left to wake the sleepers. `spec/GroupCommit.tla` did not model commits from outside the leader, so it could not show this. Now it does, and `OutsideWakesNobody` is the old code
+- **Property:** `EveryCallerReturns`
+- **Written by:** agent
+- **Affected:** 1.0.0, for programs that embed the library and call `Queue.compact` or `Queue.commit` while other threads wait. The server calls neither
+
+When a leader finishes, it wakes everyone it settled and one more caller to lead the next batch. If another thread called `Queue.compact` before that caller looked, the compaction settled its record, or failed the queue. It then returned without leading, and nobody woke the callers behind it. They slept until somebody else happened to make a request. No data was lost and no false answer was given.
+
+**Fix:** a commit from outside the leader wakes callers the way a leader does, unless somebody is leading already (`commit_outside` in `src/queue.blood`). On the same 3,000 runs, the old code hung within the first 500 of each half and the new code finished them all. Regression test: "a compaction beside the leader leaves nobody asleep".
+
 # Found other ways
 
 The simulator missed these because of what it did not model: it is single-threaded, had no disk that could fill, never damaged the newest segment, and does not include the HTTP server.

@@ -11,11 +11,11 @@ HERE = pathlib.Path(__file__).resolve().parent
 VERSION, SHA256 = "1.7.4", "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 STORAGE = ("NothingLost AckedIsDurable RefusesOnlyDamage TailIsOneSegment", "RecoveryEnds WritesEnd CompactionEnds")
-COMMIT = ("AckedIsDurable OneLeader SomebodyLeads TypeOK", "EveryCallerReturns FailureRestarts")
+COMMIT = ("AckedIsDurable OneLeader SomebodyLeads SleepersAreWatched TypeOK", "EveryCallerReturns FailureRestarts")
 LEASES = ("RecordsFit TokensUnique Exclusive AttemptsBounded NothingLost NothingReturns KeysUnique", "EveryJobEnds")
 SPACE = ("NeverFills CompactionFits", "")
 storage = dict(MaxRecords=3, MaxBatch=2, SegItems=4, MaxCrashes=2, MaxFaults=1, MaxCompactions=1, MaxRot=0)
-commit = dict(Callers="{a, b, c}", MaxFaults=1, MaxCrashes=1, Relative="TRUE")
+commit = dict(Callers="{a, b, c}", MaxFaults=1, MaxCrashes=1, MaxOutside=1, Relative="TRUE")
 leases = dict(Jobs="{1, 2}", Queues="{1}", Keys="{0, 1}", MaxAttempts=2, MaxRevives=0, LeaseTimes="{2}", Delays="{0, 1}",
               Jumps="{2}", MaxCrashes=1, MaxPend=2, MaxTries=2, Floor=0, CanExtend="TRUE")
 one_job = dict(leases, Jobs="{1}", MaxRevives=1, MaxTries=3, MaxCrashes=2)
@@ -64,6 +64,7 @@ BUGS = [
     ("RetryFailedSync", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),
     ("TrustPageCache", "planted", "GroupCommit", dict(commit, MaxCrashes=2), *COMMIT, "AckedIsDurable"),
     ("NoHeir", "planted", "GroupCommit", commit, "", "EveryCallerReturns", "temporal"),
+    ("OutsideWakesNobody", "BUGS.md #6", "GroupCommit", commit, "", "EveryCallerReturns", "temporal"),
     ("FailureWakesNobody", "planted", "GroupCommit", dict(commit, MaxCrashes=0), "", "EveryCallerReturns", "temporal"),
     ("Barging", "BUGS.md, waits of 633 ms", "GroupCommit", commit, "", "EveryCallerReturns", "temporal"),
     ("StayUp", "BUGS.md, a failed server kept running", "GroupCommit", commit, "", "FailureRestarts", "temporal"),
