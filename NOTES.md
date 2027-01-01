@@ -75,10 +75,19 @@ A test taking `(seed: u64, mut t: std.Tape)` shrinks on failure and prints a `bt
 - `--target aarch64-linux-gnu` does not link from macOS with Apple's `ld`. Build on Linux.
 - The same seed gives the same trace hash on macOS and Linux arm64.
 
+- `std.sync` has no condition variable. Each waiting caller parks on its own `WaitFlag`.
+- The standard library cannot report free disk space, so durq calls `statvfs` itself.
+
+## Changes after the first version
+
+- The 2 ms batching window is off by default. Once the leader wakes callers directly, batches fill during the previous fsync
+  anyway, and a lone client no longer waits for nothing.
+- `dedupe_key`, reserved in the spec, is implemented.
+
 ## Known limits
 
-- An expired lease is noticed at the next lease, ack, nack or extend on any queue. Until then `stats` still counts it as leased
-  and `dead` does not list it.
-- Every live job, with its payload, is held in memory. A snapshot is encoded while holding the state lock, so compaction
-  briefly pauses callers in proportion to the live data.
-- `done` counts are kept per queue name for ever.
+See OPERATING.md for sizing. Also:
+
+- `done` counts are kept per queue name forever.
+- A worker with nothing to do must poll. There is no long-polling lease.
+- Each HTTP request handles one enqueue or ack. Batches happen only across requests.

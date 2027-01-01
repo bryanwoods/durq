@@ -1,7 +1,9 @@
-# Bugs the simulator found
+# Bugs
 
-Real bugs only. The nine bugs planted on purpose are listed in DESIGN.md.
+Real bugs only, all written by an agent. The ten bugs planted on purpose are listed in DESIGN.md.
 A replay token depends on the simulator's action list, so each entry names the commit whose simulator it replays on. To see it fail, undo the fix there first.
+
+# Found by the simulator
 
 ## 1. Damage before a half-created segment was taken for a torn write
 
@@ -14,3 +16,27 @@ A replay token depends on the simulator's action list, so each entry names the c
 Recovery forgives a bad record only at the end of the last segment. When a crash left a new segment without its header, recovery deleted it and then treated the segment before it as the last one. That segment had been finished and synced, so a bad record in it is real damage, but recovery trimmed it as a torn write and silently dropped acknowledged jobs.
 
 **Fix:** the segment before a half-created one no longer gets the torn-write allowance (`may_be_torn` in `src/log/recovery.blood`, in the commit that adds this file). Regression test: "damage before a half-created segment refuses to open".
+
+## 2. Retrying a job that a crash had killed stopped the queue from opening
+
+- **Date:** 2026-12-31
+- **Token:** `sim1:0:none:22,100,106-107,123,162-163` (seed 0), on the commit that adds this entry's fix
+- **Invariant:** I1
+- **Trace:** 1,500 steps shrunk to 7: [failures/bug-002-seed-0.trace](failures/bug-002-seed-0.trace)
+- **Written by:** agent
+
+When a crash interrupts a job's last attempt, recovery works out that the job is dead and logs nothing. Retrying it then logged a `Revive`. On the next replay the job still looked leased at that point, so the record was refused and the whole queue would not open. It never shipped: the simulator and the property test both caught it the first time the new code ran.
+
+**Fix:** replay accepts a `Revive` for a job whose last attempt never ended (`State.apply` in `src/core/state.blood`).
+
+# Found other ways
+
+The simulator could not have found these. It is single-threaded, had no disk that could fill, and does not include the HTTP server.
+
+| Bug | Found by | Fix |
+|---|---|---|
+| A full disk failed the queue, and it could not reopen because recovery needs space | filling a 12 MB disk | refuse new jobs early; the simulated disk can now fill, with invariant I9 and a planted bug |
+| With the disk filled by something else, a compaction that could not fit failed the queue | the same test | never start one that may not fit |
+| Callers could wait up to 633 ms, or 4 s without the batching window, for a 4 ms write, because newcomers kept taking the commit lock first | a load test | the leader wakes exactly the callers it settled |
+| After a disk failure the server kept running, answered 503 to everything and never said why | the full-disk test | it exits with the reason |
+| A 1 MiB payload was refused over HTTP | `scripts/api.py` | raise the HTTP library's own body limit |

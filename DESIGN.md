@@ -3,10 +3,18 @@
 ## The path of a write
 
 1. A caller takes the state lock. `core.Machine` checks the request, changes the in-memory state and emits log records, which join the open batch. No I/O happens here.
-2. The caller waits until its records are durable. Whichever waiter gets the I/O lock first leads: it leaves the batch open for up to 2 ms or 256 records, then writes and fsyncs it.
-3. Only then does any caller in that batch get an answer.
+2. The caller waits until its records are durable. One waiter leads: it writes and fsyncs everything staged so far. While it does, the next batch fills up.
+3. The leader wakes exactly the callers whose records are now durable, and one more to lead the next batch. Only now does anyone get an answer.
 
 If a write or fsync fails, the queue is `Failed`. It refuses every call, and writes nothing more, until it is reopened. An fsync is never retried, because after a failure the kernel may already have dropped the data.
+
+## Room on the disk
+
+Filling the disk would fail the queue and leave recovery no space to work in. So a new job is refused unless the disk would still hold a copy of the newest segment, a snapshot of every live job, and a reserve. Leasing and finishing are never refused, so a full queue can drain. A compaction never starts unless it fits.
+
+## Keys
+
+An enqueue can carry a key. While a job with that key exists in the queue, the same enqueue returns that job. The key is part of the job's record, so it survives crashes, and a repeated enqueue waits for the original to be durable before it is answered.
 
 ## Files
 
@@ -51,11 +59,12 @@ After every step the queue's answer is compared with the model's. After every cr
 | I6 | Recovering twice gives the same bytes as once |
 | I7 | Damage outside an unfinished last write is always reported |
 | I8 | A failed queue answers nothing and writes nothing |
+| I9 | The queue never fails by filling the disk itself |
 | model | Any other difference from the model |
 
 ### Planted bugs
 
-A simulator that finds nothing proves nothing, so `durq sim --canaries` plants nine known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
+A simulator that finds nothing proves nothing, so `durq sim --canaries` plants ten known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
 
 Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways.
 
@@ -73,6 +82,6 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 
 ## Not checked
 
-- Threads. The simulator is single-threaded, so a race between callers would only show in the kill test or the API test.
+- Threads. The simulator is single-threaded, so races are left to `scripts/hammer.py` under ThreadSanitizer, and to the kill test.
 - Real power loss. `kill -9` leaves the operating system and its page cache running.
 - A disk that lies about fsync. Nothing in software can survive that.

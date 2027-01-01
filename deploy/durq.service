@@ -1,0 +1,28 @@
+# systemd unit. Install the binary as /usr/local/bin/durq, copy this to /etc/systemd/system,
+# then: systemctl enable --now durq
+[Unit]
+Description=durq job queue
+After=local-fs.target
+# A disk that stays broken should not restart forever.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+ExecStart=/usr/local/bin/durq serve --dir /var/lib/durq
+DynamicUser=yes
+StateDirectory=durq
+# durq stops itself when a write fails. Starting again recovers from the log.
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
