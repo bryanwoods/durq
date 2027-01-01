@@ -56,6 +56,29 @@ A test taking `(seed: u64, mut t: std.Tape)` shrinks on failure and prints a `bt
 2 workers, 2 jobs, `max_attempts = 2`: **205 reachable states, 893 edges**, all safe for I2, I3 and I4, and the real
 `core.Machine` conforms on every edge. Three planted bugs are each caught.
 
+6. **Recovery rewrites the tail segment instead of truncating it.** If an fsync fails and only the process restarts, the page
+   cache can still show bytes the disk never got, and a later fsync of that file can succeed without writing them. Copying the
+   valid part to a new file and renaming it avoids that. The simulated disk models it, and a ninth canary (`trust-page-cache`,
+   plain truncation) shows it matters.
+7. **`Disk` has two more operations than the sketch**, `make_dir` and `close`.
+8. **HTTP uses `http.Exchange` with a worker pool, not `@derive(http.Api)`.** Derived handlers run on the one connection thread,
+   so each request would wait for its own fsync and nothing would ever share one.
+9. **The simulator shrinks by action index, not with `std.Tape`.** Each action depends only on the seed and its index, so
+   dropping some leaves the rest unchanged and a replay token is a seed plus a list of indices.
+
+## Found on the way
+
+- An explicit `linear` on a struct stops it being `Shareable`, even when every field is. The mutexes inside `Queue` already
+  make it linear, so the keyword was dropped.
+- `http.Config.max_body` defaults to 1 MiB and wins over a larger `BodyPlan.Worker { max_bytes }`. Until it was raised, a 1 MiB
+  payload, which is legal, was refused because base64 makes it larger. `scripts/api.py` found this.
+- `--target aarch64-linux-gnu` does not link from macOS with Apple's `ld`. Build on Linux.
+- The same seed gives the same trace hash on macOS and Linux arm64.
+
 ## Known limits
 
-`Machine.lease`, `sweep` and `stats` scan every job. Index them before the M6 benchmarks.
+- An expired lease is noticed at the next lease, ack, nack or extend on any queue. Until then `stats` still counts it as leased
+  and `dead` does not list it.
+- Every live job, with its payload, is held in memory. A snapshot is encoded while holding the state lock, so compaction
+  briefly pauses callers in proportion to the live data.
+- `done` counts are kept per queue name for ever.
