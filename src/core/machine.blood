@@ -39,6 +39,7 @@ pub enum Canary {
     WallClockLeases,
     TrustPageCache,
     NoDiskReserve,
+    TrustTail,
 }
 
 pub struct Machine { pub state: State, pub canary: Canary }

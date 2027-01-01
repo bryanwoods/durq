@@ -55,7 +55,7 @@ impl std.Show for Action {
             .Arm { fault } => "the disk will fail: $fault",
             .CutPower { after, .. } => "the power will go after $after disk operations",
             .CutCompact { after, .. } => "compact, and the power goes after $after disk operations",
-            .Rot { .. } => "a byte rots in a finished segment",
+            .Rot { .. } => "a byte of acknowledged data rots",
         }
         out.push(text)
     }

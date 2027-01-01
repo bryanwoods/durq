@@ -15,9 +15,12 @@ pub struct Writer {
 /// final: after a failed fsync the kernel may have dropped the pages, so it is never retried.
 pub fn Writer.write(mut w: Writer, batch: [u8], first: u64) needs { durq.Disk } fails { durq.IoError } {
     if w.tail_len > SEGMENT_HEAD && w.tail_len + batch.len() > w.segment_bytes { w.roll(first)? }
-    durq.Disk.append(w.tail, batch)?
-    w.tail_len += batch.len()
-    w.wal_bytes += batch.len()
+    let out = Vec.with_capacity<u8>(batch.len() + MARK)
+    mark(mut out, w.tail_len, first)
+    out.push_bytes(batch)
+    durq.Disk.append(w.tail, out)?
+    w.tail_len += out.len()
+    w.wal_bytes += out.len()
     if w.canary is .AckBeforeSync { return }
     if w.canary is .RetryFailedSync {
         durq.Disk.sync(w.tail) catch { _ => durq.Disk.sync(w.tail)? }

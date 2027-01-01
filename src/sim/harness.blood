@@ -423,17 +423,20 @@ priv fn reopen(mut c: Run) -> Option<durq.Queue> needs { durq.Disk } {
     }
 }
 
-/// Damages a finished segment that recovery needs. The log must refuse to open.
+/// Damages acknowledged data that recovery needs: anywhere in a finished segment, or anywhere before the
+/// last batch of the newest one. The log must refuse to open.
 priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
     let names: Vec<str> = durq.Disk.list(DIR) ?? []
     let (segments, snapshots) = durq.log.survey(names)
-    if segments.len() < 2 { return }
-    let victim = segments[segments.len() - 2]
+    if segments.len() == 0 { return }
+    let newest = seed % 2 == 0 || segments.len() == 1
+    let victim = segments[segments.len() - (if newest { 1 } else { 2 })]
     if snapshots.len() > 0 && victim < snapshots[snapshots.len() - 1] { return }
     let path = "$DIR/${durq.log.segment_name(victim)}"
-    let size = (durq.Disk.read_all(path) ?? []).len()
-    if size <= durq.log.SEGMENT_HEAD { return }
-    let at = durq.log.SEGMENT_HEAD + seed % (size - durq.log.SEGMENT_HEAD)
+    let bytes: Vec<u8> = durq.Disk.read_all(path) ?? []
+    let end = if newest { durq.log.last_batch(bytes, durq.log.SEGMENT_HEAD) ?? 0 } else { bytes.len() }
+    if end <= durq.log.SEGMENT_HEAD { return }
+    let at = durq.log.SEGMENT_HEAD + seed / 2 % (end - durq.log.SEGMENT_HEAD)
     durq.DiskCtl.rot(path, at)
     c.tally.rotted += 1
     note(mut c, "    byte $at of ${durq.log.segment_name(victim)} rots")
@@ -441,7 +444,7 @@ priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
         durq.log.Corrupt { .. } => true,
         durq.IoError { .. } => false,
     }
-    if !refused { violate(mut c, "I7", "opened a log with a rotten record in a finished segment") }
+    if !refused { violate(mut c, "I7", "opened a log with rotten acknowledged records") }
 }
 
 priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, durq.DiskCtl } {

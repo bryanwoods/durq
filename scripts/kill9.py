@@ -2,6 +2,7 @@
 import base64, http.client, json, os, random, signal, subprocess, sys, threading, time
 
 binary, home, port, rounds, seed = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+longest = float(sys.argv[6]) if len(sys.argv) > 6 else 0.2
 rng = random.Random(seed)
 os.makedirs(home)
 data = os.path.join(home, "data")
@@ -190,7 +191,7 @@ for i in range(rounds):
     threads = [threading.Thread(target=load, args=(stop, random.Random(rng.random()))) for _ in range(8)]
     for t in threads:
         t.start()
-    time.sleep(rng.uniform(0.01, 0.2))
+    time.sleep(rng.uniform(0.01, longest))
     server.send_signal(signal.SIGKILL)
     counts["kills"] += 1
     server.wait()

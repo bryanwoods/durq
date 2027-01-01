@@ -1,0 +1,18 @@
+#!/bin/sh
+# Stands in for the durq binary in kill9.py: `serve` boots the machine, so killing it cuts the power.
+set -eu
+[ "$1" = serve ] || exit 0
+dir=$3 port=$5
+mkdir -p "$dir"
+if [ ! -f "$dir/disk.img" ]; then
+    truncate -s 256M "$dir/disk.img"
+    mkfs.ext4 -q "$dir/disk.img"
+fi
+case $(uname -m) in
+aarch64) set -- qemu-system-aarch64 -M virt -cpu max -append "console=ttyAMA0 quiet loglevel=0 panic=-1" ;;
+*) set -- qemu-system-x86_64 -cpu max -append "console=ttyS0 quiet loglevel=0 panic=-1" ;;
+esac
+exec "$@" -m 512 -smp 1 -display none -monitor none -serial stdio -no-reboot -kernel /vm/kernel -initrd /vm/initrd \
+    -drive "file=$dir/disk.img,format=raw,if=none,id=d,cache=writeback" -device virtio-blk-pci,drive=d \
+    -netdev "user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-pci,netdev=n,romfile= \
+    < /dev/null 1>&2

@@ -15,6 +15,8 @@ pub const T_DEAD: u8 = 5
 pub const T_ENQUEUE_KEYED: u8 = 6
 pub const T_REVIVE: u8 = 7
 pub const T_DROP: u8 = 8
+/// Starts every batch. It is not a record and takes no LSN.
+pub const T_BATCH: u8 = 9
 /// Snapshot-only frames.
 pub const T_SNAP_HEAD: u8 = 16
 pub const T_SNAP_DONE: u8 = 17
@@ -94,6 +96,43 @@ pub fn frame_at(b: [u8], at: u64) -> Frame fails { Torn } {
     let end = at + FRAME_HEAD + len
     if std.hash.crc32c(b[at + FRAME_HEAD..end]) != std.bytes.load_u32_le(b, at + 4) { fail Torn { at } }
     Frame { kind: b[at + FRAME_HEAD], body: at + FRAME_HEAD + 1, end }
+}
+
+/// Bytes `mark` adds.
+pub const MARK: u64 = 25
+
+/// Starts a batch at file offset `at` whose first record is `first`. Carrying its own position means
+/// that a copy of a log inside somebody's payload never passes for a batch.
+pub fn mark(mut out: Vec<u8>, at: u64, first: u64) {
+    let f = begin(mut out, T_BATCH)
+    out.push_u64_le(at)
+    out.push_u64_le(first)
+    seal(mut out, f)
+}
+
+/// The first LSN of the batch that frame `f`, found at `at`, starts.
+pub fn batch_first(b: [u8], f: Frame, at: u64) -> u64 fails { Torn } {
+    if f.kind != T_BATCH || f.end - at != MARK || std.bytes.load_u64_le(b, f.body) != at { fail Torn { at } }
+    std.bytes.load_u64_le(b, f.body + 8)
+}
+
+/// Where the last batch that starts at or after `from` begins. Batches are written one at a time, each
+/// only after the one before is durable, so anything bad before this point is damage and not a torn
+/// write.
+pub fn last_batch(b: [u8], from: u64) -> Option<u64> {
+    if b.len() < MARK { return .None }
+    let at = b.len() - MARK + 1
+    while at > from {
+        at -= 1
+        // The length and type bytes rule out nearly every position before any CRC is computed.
+        if b[at + FRAME_HEAD] != T_BATCH || std.bytes.load_u32_le(b, at) != 17 { continue }
+        let found: Option<u64> = match (try frame_at(b, at)) {
+            .Ok(f) => match (try batch_first(b, f, at)) { .Ok(_) => .Some(at), .Err(_) => .None },
+            .Err(_) => .None,
+        }
+        if found is .Some(_) { return found }
+    }
+    .None
 }
 
 /// Reads fields out of a frame's body without ever running past its end.

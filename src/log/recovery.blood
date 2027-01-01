@@ -104,11 +104,22 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
         let bytes = if is_last { std.mem.take(mut last_bytes) } else { durq.Disk.read_all("$dir/$name")? }
         if !segment_head_ok(bytes, first) { fail Corrupt { file: move name, why: "bad header" } }
         let at = SEGMENT_HEAD
+        // Where a batch starts that has no records yet.
+        let bare: Option<u64> = .None
         while at < bytes.len() {
             let next: Result<Frame, Torn> = try frame_at(bytes, at)
             let .Ok(f) = next else {
-                if (is_last && may_be_torn) || canary is .SkipMiddleCorruption { break }
+                // Logs written before batches were marked have none to find, and keep the old rule.
+                let damaged = !(canary is .TrustTail) && last_batch(bytes, at + 1) is .Some(_)
+                if (is_last && may_be_torn && !damaged) || canary is .SkipMiddleCorruption { break }
                 fail Corrupt { file: move name, why: "bad record at byte $at, before the end of the log" }
+            }
+            if f.kind == T_BATCH {
+                let n = batch_first(bytes, f, at) catch { Torn { at } => fail Corrupt { file: move name, why: "misplaced batch at byte $at" } }
+                if n != lsn && !(canary is .SkipMiddleCorruption) { fail Corrupt { file: move name, why: "the batch at byte $at should start at record $lsn, not $n" } }
+                bare = .Some(at)
+                at = f.end
+                continue
             }
             if lsn >= base {
                 let r = decode(bytes, f) catch { Torn { at } => fail Corrupt { file: move name, why: "undecodable record at byte $at" } }
@@ -116,7 +127,11 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
             }
             lsn += 1
             at = f.end
+            bare = .None
         }
+        // A marker whose records never landed goes too. A segment that looks used but holds no record
+        // would share its first LSN, and so its name, with the next one.
+        if bare is .Some(b) { at = b }
         wal_bytes += at
         if is_last {
             good = at

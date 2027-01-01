@@ -1,0 +1,110 @@
+/// The commit hand-off in `Queue.wait`, explored exhaustively: three callers, one of whom leads at a
+/// time. Each critical section under the state lock is one step, in any order the threads might take.
+namespace durq.queue_tests
+
+@derive(Eq, Ord, Hash, Copy)
+priv enum At { Start, Staged, Parked, Woken, Writing, Written, Answered, Refused }
+
+/// `lsn` is the caller's own record; `upto` is what a leader took when it began writing.
+@derive(Eq, Ord, Hash, Copy)
+priv struct Caller { priv at: At, priv lsn: u8, priv upto: u8 }
+
+@derive(Eq, Ord, Hash, Copy)
+priv struct S { priv c: [Caller; 3], priv next: u8, priv durable: u8, priv leading: bool, priv failed: bool }
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum A { Stage { i: u8 }, Enter { i: u8 }, Write { i: u8 }, WriteFails { i: u8 }, HandOff { i: u8 } }
+
+@derive(Eq, Copy)
+priv enum Bug { None, NoHeir, AnswerEarly, FailureWakesNobody }
+
+@derive(Copy)
+priv struct HandOver { priv bug: Bug }
+
+priv fn next(m: HandOver, s: S, a: A) -> Option<S> {
+    let n = s
+    match a {
+        .Stage(i) => {
+            if !(s.c[i.to_u64()].at is .Start) || s.failed { return .None }
+            n.next += 1
+            n.c[i.to_u64()] = Caller { at: .Staged, lsn: n.next, upto: 0 }
+        },
+        // The top of the loop in `wait`.
+        .Enter(i) => {
+            let k = i.to_u64()
+            if !(s.c[k].at is .Staged | .Woken) { return .None }
+            n.c[k].at = if s.durable >= s.c[k].lsn { .Answered }
+                else if s.failed { .Refused }
+                else if !s.leading { n.leading = true; n.c[k].upto = s.next; .Writing }
+                else if m.bug is .AnswerEarly { .Answered }
+                else { .Parked }
+        },
+        .Write(i) => {
+            let k = i.to_u64()
+            if !(s.c[k].at is .Writing) { return .None }
+            n.durable = s.c[k].upto
+            n.c[k].at = .Written
+        },
+        .WriteFails(i) => {
+            let k = i.to_u64()
+            if !(s.c[k].at is .Writing) { return .None }
+            n.failed = true
+            n.c[k].at = .Written
+        },
+        // The end of `lead`.
+        .HandOff(i) => {
+            let k = i.to_u64()
+            if !(s.c[k].at is .Written) { return .None }
+            n.leading = false
+            n.c[k].at = .Woken
+            let heir = m.bug is .NoHeir
+            for j in 0..3u64 {
+                if !(s.c[j].at is .Parked) { continue }
+                if s.c[j].lsn <= s.durable || (s.failed && !(m.bug is .FailureWakesNobody)) { n.c[j].at = .Woken }
+                else if !heir { heir = true; n.c[j].at = .Woken }
+            }
+        },
+    }
+    .Some(n)
+}
+
+impl verify.Named<A> for HandOver { fn action_name(_m: Self, a: A) -> str { "$a" } }
+
+impl verify.Model<S, A> for HandOver {
+    fn init(_m: Self, mut out: Vec<S>) {
+        let c = Caller { at: .Start, lsn: 0, upto: 0 }
+        out.push(S { c: [c, c, c], next: 0, durable: 0, leading: false, failed: false })
+    }
+    fn actions(m: Self, s: S, mut out: Vec<A>) {
+        for i in 0..3u8 {
+            for a in [A.Stage(i), A.Enter(i), A.Write(i), A.WriteFails(i), A.HandOff(i)] { if next(m, s, a) is .Some(_) { out.push(a) } }
+        }
+    }
+    fn step(m: Self, s: S, a: A) -> Option<S> { next(m, s, a) }
+    fn check(_m: Self, s: S, mut broken: Vec<verify.FailureId>) {
+        let (parked, moving, leaders): (u8, u8, u8) = (0, 0, 0)
+        for c in s.c {
+            if c.at is .Parked { parked += 1 }
+            if c.at is .Staged | .Woken | .Writing | .Written { moving += 1 }
+            if c.at is .Writing | .Written { leaders += 1 }
+            if c.at is .Answered && c.lsn > s.durable { broken.push(verify.FailureId.invariant("early", verify.FailureKind.Custom("answered before durable"))) }
+        }
+        // Nobody left to wake them: these callers would wait forever.
+        if parked > 0 && moving == 0 { broken.push(verify.FailureId.invariant("stuck", verify.FailureKind.Custom("a caller sleeps forever"))) }
+        if leaders > 1 { broken.push(verify.FailureId.invariant("leaders", verify.FailureKind.Custom("two leaders"))) }
+    }
+}
+
+test "no caller is answered early, left asleep, or led by two leaders" {
+    let space = verify.spec<HandOver, S, A>(HandOver { bug: .None }).explore(.{ name: "hand-off" })
+    assert space.states_len() == 3781
+}
+
+test "each planted hand-off bug is caught" {
+    let caught: Vec<verify.BreakVerdict> = []
+    for c in [(Bug.NoHeir, "stuck"), (Bug.AnswerEarly, "early"), (Bug.FailureWakesNobody, "stuck")] {
+        let proof = verify.spec<HandOver, S, A>(HandOver { bug: c.0 }).try_explore(.{ name: "hand-off" }).verdict
+        caught.push(verify.breaks("bug ${c.1}", proof, op: .Some(c.1.clone())))
+    }
+    verify.assert_all_break(caught)
+}

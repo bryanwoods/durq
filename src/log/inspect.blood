@@ -46,8 +46,14 @@ pub fn inspect(dir: str, list_records: bool) -> Report needs { durq.Disk } fails
         while at < bytes.len() {
             let .Ok(f) = (try frame_at(bytes, at)) else {
                 end = "stops at byte $at of ${bytes.len()}"
-                if is_last { out.torn_tail = .Some("$name $end") } else { out.problems.push("$name $end") }
+                if is_last && last_batch(bytes, at + 1) is .None { out.torn_tail = .Some("$name $end") } else { out.problems.push("$name $end") }
                 break
+            }
+            if f.kind == T_BATCH {
+                let right = match (try batch_first(bytes, f, at)) { .Ok(l) => l == first + n, .Err(_) => false }
+                if !right { out.problems.push("$name has a misplaced batch at byte $at") }
+                at = f.end
+                continue
             }
             match (try decode(bytes, f)) {
                 .Ok(r) => if list_records { out.lines.push("  ${first + n}  ${describe(r)}") },

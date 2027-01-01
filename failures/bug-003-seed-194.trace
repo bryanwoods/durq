@@ -1,0 +1,28 @@
+replay: durq sim --replay sim1:194:none:1235,1481,1483,1491,1496,1498-1500,1502,1508,1510,1526-1527,1535
+broke:  I1, acknowledged records were lost: 3 promised, the log ends at 2
+shrunk: 4000 steps to 14 in 161 runs
+
+steps
+  1235: enqueue on q0, 28 bytes, due in 0 s, 1 attempts, key k2
+  1481: compact
+  1483: the disk will fail: Fault.Append
+  1491: enqueue on q1, 7 bytes, due in 2 s, 2 attempts, key k1
+  1496: commit
+      the queue failed: append file 2: injected: no space
+  1498: commit
+  1499: 0 s pass
+  1500: worker 0 acks
+      recovered up to record 2 (acknowledged 2, issued 3)
+  1502: compact, and the power goes after 14 disk operations
+  1508: worker 3 leases up to 3 from q0 for 2 s
+  1510: commit
+  1526: the disk will fail: Fault.Sync
+  1527: enqueue on q1, 12 bytes, due in 0 s, 3 attempts
+  1535: commit
+      the queue failed: sync file 8: injected: I/O error
+      recovered up to record 2 (acknowledged 3, issued 4)
+  VIOLATION I1: acknowledged records were lost: 3 promised, the log ends at 2
+
+disk
+  snap-00000000000000000002.snap: 1 jobs, 118 bytes, ok
+  wal-00000000000000000002.seg: 0 records from 2, 41 bytes, ok

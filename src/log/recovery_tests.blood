@@ -9,6 +9,21 @@ priv fn fill() needs { durq.Disk, durq.Clock } fails { durq.IoError, durq.log.Co
     for i in 0..8u64 { let _ = q.enqueue("a", std.bytes.of_str("payload $i"), durq.EnqueueOpts {})? }
 }
 
+/// Compacts, adds six jobs, and answers the resulting state.
+priv fn more() -> Vec<u8> needs { durq.Disk, durq.Clock } fails { durq.IoError, durq.log.Corrupt, durq.core.Reject, durq.QueueFailed } {
+    let q = durq.Queue.open("/q", small())?
+    defer q.abandon()
+    q.compact()?
+    for i in 0..6u64 { let _ = q.enqueue("b", std.bytes.of_str("more $i"), durq.EnqueueOpts {})? }
+    q.image()
+}
+
+priv fn add(payload: [u8]) needs { durq.Disk, durq.Clock } fails { durq.IoError, durq.log.Corrupt, durq.core.Reject, durq.QueueFailed } {
+    let q = durq.Queue.open("/q", small())?
+    defer q.abandon()
+    let _ = q.enqueue("a", payload, durq.EnqueueOpts {})?
+}
+
 priv fn segments() -> Vec<u64> needs { durq.Disk } fails { durq.IoError } { durq.log.survey(durq.Disk.list("/q")?).0 }
 
 priv fn opens() -> Result<u64, durq.log.Corrupt> needs { durq.Disk } fails { durq.IoError, durq.QueueFailed } {
@@ -53,6 +68,57 @@ test "damage in a finished segment refuses to open" {
         assert all.len() > 2
         durq.DiskCtl.rot("/q/${durq.log.segment_name(all[0])}", durq.log.SEGMENT_HEAD + 12)
         assert opens()? is .Err(_)
+    }
+}
+
+/// Every byte of every file, one at a time. Opening must refuse, or give exactly the right state, except
+/// that damage to the very last batch may pass for an unfinished write.
+test "no single damaged byte ever goes unnoticed" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        let whole = more()?
+        durq.DiskCtl.restart()
+        let (refused, same, torn): (u64, u64, u64) = (0, 0, 0)
+        let newest = segments()?
+        let tail = durq.log.segment_name(newest[newest.len() - 1])
+        for name in durq.Disk.list("/q")? {
+            let bytes = durq.Disk.read_all("/q/$name")?
+            let last = durq.log.last_batch(bytes, 0) ?? 0
+            for at in 0..bytes.len() {
+                let before = durq.DiskCtl.save()
+                durq.DiskCtl.rot("/q/$name", at)
+                let got: Option<bool> = try {
+                    let r = durq.Queue.open("/q", small())?
+                    defer r.abandon()
+                    .Some(r.image() == whole)
+                } catch { durq.log.Corrupt { .. } => .None, _ => ? }
+                match got {
+                    .None => refused += 1,
+                    .Some(true) => same += 1,
+                    .Some(false) => {
+                        if name != tail || at < last { std.test.fail_msg("byte $at of $name was damaged and nobody noticed") }
+                        torn += 1
+                    },
+                }
+                durq.DiskCtl.restore(move before)
+                durq.DiskCtl.restart()
+            }
+        }
+        assert refused > 400 && torn > 0
+    }
+}
+
+/// A payload may hold anything, including a piece of a durq log.
+test "a log stored inside a payload does not look like a batch" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let inner: Vec<u8> = []
+        durq.log.mark(mut inner, 16, 1)
+        durq.log.encode(mut inner, .Ack { id: 1, attempt: 1 })
+        add(inner)?
+        durq.DiskCtl.restart()
+        // Damage the only batch. It may be an unfinished write, whatever its payload says.
+        durq.DiskCtl.rot("/q/${durq.log.segment_name(1)}", 50)
+        assert opens()? == .Ok(0)
     }
 }
 

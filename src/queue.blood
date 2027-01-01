@@ -146,7 +146,7 @@ priv fn too_full(s: Mem, cfg: Config, more: u64) -> bool {
 }
 
 priv fn needed(s: Mem, cfg: Config, more: u64) -> u64 {
-    s.tail_len + s.m.state.live_bytes + 3 * (s.batch.len() + more) + cfg.reserve_bytes
+    s.tail_len + s.m.state.live_bytes + 3 * (s.batch.len() + more + durq.log.MARK) + cfg.reserve_bytes
 }
 
 /// Free disk space below which new jobs are refused.
