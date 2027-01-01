@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="durq" width="420">
+</p>
+
 # durq
 
 durq is a single-node, durable job queue with an HTTP/JSON interface. It offers at-least-once delivery with leases, retries with backoff, dead-lettering, delayed jobs and idempotent enqueue. State lives in a write-ahead log on local disk. There are no external dependencies at runtime.

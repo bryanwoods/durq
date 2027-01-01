@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" role="img" aria-label="durq: a teenager with a pompadour, sunglasses and a leather jacket">
+  <defs><clipPath id="c"><circle cx="200" cy="200" r="190"/></clipPath></defs>
+  <circle cx="200" cy="200" r="190" fill="#E4573D"/>
+  <g clip-path="url(#c)">
+    <!-- neck and t-shirt -->
+    <path d="M166 250h68v60l-34 40-34-40z" fill="#DDA578"/>
+    <path d="M150 400V312q50 34 100 0v88z" fill="#FFF6E5"/>
+    <!-- jacket -->
+    <path d="M20 400q4-74 70-92l62-20 48 112z" fill="#17181C"/>
+    <path d="M380 400q-4-74-70-92l-62-20-48 112z" fill="#17181C"/>
+    <!-- popped collar and lapels -->
+    <path d="M128 236l-22 66 54 62 24-12-30-58z" fill="#2B2D34" stroke="#FFF6E5" stroke-width="4" stroke-linejoin="round"/>
+    <path d="M272 236l22 66-54 62-24-12 30-58z" fill="#2B2D34" stroke="#FFF6E5" stroke-width="4" stroke-linejoin="round"/>
+    <!-- zip -->
+    <path d="M286 334l42 20" stroke="#FFF6E5" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 9"/>
+    <!-- ears and face -->
+    <circle cx="134" cy="190" r="15" fill="#DDA578"/>
+    <circle cx="266" cy="190" r="15" fill="#DDA578"/>
+    <path d="M138 118h124v86q0 34-26 54-18 14-36 14t-36-14q-26-20-26-54z" fill="#F2C193"/>
+    <!-- sideburns -->
+    <path d="M136 134h16v64l-16-10zM264 134h-16v64l16-10z" fill="#17181C"/>
+    <!-- pompadour -->
+    <path d="M132 152q-18-50 14-82 34-34 88-28 60 6 62 52 1 32-30 58-8-26-34-28-46-2-70 6-22 6-30 22z" fill="#17181C"/>
+    <path d="M160 104q22-34 66-32 34 2 40 24" fill="none" stroke="#FFF6E5" stroke-width="6" stroke-linecap="round"/>
+    <!-- sunglasses -->
+    <path d="M142 168h116v8q-2 30-28 30-20 0-26-24h-8q-6 24-26 24-26 0-28-30z" fill="#17181C"/>
+    <path d="M156 178l12 14M220 178l12 14" stroke="#FFF6E5" stroke-width="5" stroke-linecap="round"/>
+    <!-- smirk and toothpick -->
+    <path d="M182 236q20 8 36-6" fill="none" stroke="#17181C" stroke-width="6" stroke-linecap="round"/>
+    <path d="M214 232l66 22" stroke="#FFF6E5" stroke-width="3.5" stroke-linecap="round"/>
+  </g>
+  <circle cx="200" cy="200" r="190" fill="none" stroke="#FFF6E5" stroke-width="10"/>
+</svg>
