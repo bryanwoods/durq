@@ -1,6 +1,6 @@
 # Bugs
 
-Real bugs only, all written by an agent. The ten bugs planted on purpose are listed in DESIGN.md.
+Real bugs only, all written by an agent. The eleven bugs planted on purpose are listed in DESIGN.md.
 A replay token depends on the simulator's action list, so each entry names the commit whose simulator it replays on. To see it fail, undo the fix there first.
 
 # Found by the simulator
@@ -29,12 +29,25 @@ When a crash interrupts a job's last attempt, recovery works out that the job is
 
 **Fix:** replay accepts a `Revive` for a job whose last attempt never ended (`State.apply` in `src/core/state.blood`).
 
+## 3. A batch marker left alone by a crash could lose the next batches
+
+- **Date:** 2026-12-31
+- **Token:** `sim1:194:none:1235,1481,1483,1491,1496,1498-1500,1502,1508,1510,1526-1527,1535` (seed 194), on the commit that adds batch markers
+- **Invariant:** I1
+- **Trace:** 4,000 steps shrunk to 14: [failures/bug-003-seed-194.trace](failures/bug-003-seed-194.trace)
+- **Written by:** agent
+
+Every batch now starts with a marker. A crash could keep the marker and lose the records after it. Recovery kept such a marker, so the segment looked used while holding no records, and the next segment got the same first record number and therefore the same file name. Acknowledged records were lost. It was never committed: the simulator caught it the first time the new code ran.
+
+**Fix:** recovery also trims a marker that has no records after it (`bare` in `src/log/recovery.blood`).
+
 # Found other ways
 
-The simulator could not have found these. It is single-threaded, had no disk that could fill, and does not include the HTTP server.
+The simulator missed these because of what it did not model: it is single-threaded, had no disk that could fill, never damaged the newest segment, and does not include the HTTP server.
 
 | Bug | Found by | Fix |
 |---|---|---|
+| Damage to an old, acknowledged record in the newest segment was taken for an unfinished write, and everything after it was silently dropped | rereading recovery | batches are marked, so a later batch proves the damage is not a torn write; the simulator now damages the newest segment too, and a planted bug removes the check |
 | A full disk failed the queue, and it could not reopen because recovery needs space | filling a 12 MB disk | refuse new jobs early; the simulated disk can now fill, with invariant I9 and a planted bug |
 | With the disk filled by something else, a compaction that could not fit failed the queue | the same test | never start one that may not fit |
 | Callers could wait up to 633 ms, or 4 s without the batching window, for a 4 ms write, because newcomers kept taking the commit lock first | a load test | the leader wakes exactly the callers it settled |

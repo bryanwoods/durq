@@ -20,11 +20,15 @@ An enqueue can carry a key. While a job with that key exists in the queue, the s
 
 | File | Contents |
 |---|---|
-| `wal-<first record>.seg` | 16-byte header, then records framed as length, CRC-32C, type, body |
+| `wal-<first record>.seg` | 16-byte header, then batches: a marker holding its own file offset and first record number, then records. Everything is framed as length, CRC-32C, type, body |
 | `snap-<record>.snap` | every live job before that record, with a CRC over the whole file |
 | `LOCK` | held while the directory is open |
 
-A new segment's header and name are made durable before any record goes in. So a bad record can be an unfinished write only at the end of the last segment. Anywhere else it is damage, and recovery refuses to open.
+A new segment's header and name are made durable before any record goes in. So a bad record can be an unfinished write only in the last segment.
+
+Batches are written one at a time, each only after the one before is durable. So only the last batch can be unfinished. If any batch marker follows a bad record, that record had been synced and the disk damaged it. Recovery trims an unfinished last batch and refuses to open for anything else.
+
+**One case cannot be told apart.** If the disk damages the very last batch after it was synced, that looks exactly like an unfinished write, and it is trimmed. Logs from before batches were marked get the older, weaker rule: any bad record in the last segment is trimmed.
 
 Compaction starts a new segment, writes a snapshot to a temporary file, fsyncs it, renames it, fsyncs the directory, and only then deletes what the snapshot replaces.
 
@@ -39,7 +43,11 @@ Lease deadlines use monotonic time and are never logged. A restart ends every le
 | Model check | The lease protocol with 2 workers, 2 jobs and 2 attempts: all 205 reachable states and 893 transitions, each also run through the real state machine |
 | Property test | Random operations against the state machine and a naive model, with restarts that rebuild state from records |
 | Simulator | The real queue, log and recovery code on a simulated disk and clock |
+| Hand-off model | Three callers sharing commits, in every order their steps can take: 3,781 states. It is a model of `Queue.wait`, not the code itself |
+| Damage test | Every byte of every file in a small log, damaged one at a time |
 | Kill test | The real server on a real disk, killed under load |
+| Power-cut test | The real server in a virtual Linux machine on ext4, with the whole machine killed under load |
+| Hostile clients | Malformed, mutated, reset and stalled requests against the real server |
 
 ### The simulator
 
@@ -64,7 +72,7 @@ After every step the queue's answer is compared with the model's. After every cr
 
 ### Planted bugs
 
-A simulator that finds nothing proves nothing, so `durq sim --canaries` plants ten known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
+A simulator that finds nothing proves nothing, so `durq sim --canaries` plants eleven known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
 
 Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways.
 
@@ -82,6 +90,6 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 
 ## Not checked
 
-- Threads. The simulator is single-threaded, so races are left to `scripts/hammer.py` under ThreadSanitizer, and to the kill test.
-- Real power loss. `kill -9` leaves the operating system and its page cache running.
+- Threads. The simulator is single-threaded, so races are left to `scripts/hammer.py` under ThreadSanitizer, the hand-off model and the kill test.
+- Power loss on physical hardware. The power-cut test loses the guest's page cache, but not the cache inside a real drive.
 - A disk that lies about fsync. Nothing in software can survive that.

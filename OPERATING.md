@@ -41,4 +41,4 @@ Stop the server and copy the directory. Copying it while the server runs can giv
 
 ## Upgrade it
 
-Stop it, replace the binary, start it. Logs from older versions open. An older binary refuses a log that uses features it doesn't know, so go back only with a backup.
+Stop it, replace the binary, start it. Logs from older versions open. An older binary refuses a log written by a newer one, so go back only with a backup.

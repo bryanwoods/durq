@@ -52,7 +52,7 @@ A request that gets no answer may still have taken effect. Give an enqueue a `ke
 | `durq inspect --dir D` | checks every CRC without changing anything |
 | `durq sim --seeds N` | looks for broken guarantees on a simulated disk |
 | `durq sim --replay TOKEN` | repeats one failure exactly |
-| `durq sim --canaries` | plants ten known bugs; each must be caught |
+| `durq sim --canaries` | plants eleven known bugs; each must be caught |
 | `durq bench --dir D --batch N` | measures this machine's disk |
 
 ## Checks
@@ -62,7 +62,10 @@ blood test                          # unit, model and property tests
 ./durq sim --seeds 1000             # about 15 seconds on 10 cores
 python3 scripts/api.py ./durq       # every route, and a real write failure
 python3 scripts/hammer.py ./durq    # many clients at once
-scripts/kill9.sh 1000               # kill -9 under load, about 90 seconds
+python3 scripts/hostile.py ./durq   # malformed, stalled and dropped requests
+python3 scripts/soak.py ./durq 90   # memory and disk use must level off
+scripts/kill9.sh 1000               # kill -9 under load, a few minutes
+scripts/powercut.sh 100             # cut a virtual machine's power under load; needs Docker
 ```
 
 ## Read more
