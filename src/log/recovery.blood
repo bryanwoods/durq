@@ -92,6 +92,7 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
         fail Corrupt { file: snapshot_name(base), why: "the log segment that follows this snapshot is missing" }
     }
     let lsn: u64 = if segments.len() > 0 { segments[start] } else { 1 }
+    if segments.len() > 0 && segments[segments.len() - 1] > durq.core.MAX_COUNT { fail Corrupt { file: segment_name(segments[segments.len() - 1]), why: "no log is this long" } }
     if lsn > base { fail Corrupt { file: segment_name(lsn), why: "records from $base are missing before it" } }
 
     let wal_bytes: u64 = 0

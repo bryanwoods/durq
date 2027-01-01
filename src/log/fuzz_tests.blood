@@ -1,0 +1,280 @@
+/// Bytes nobody wrote on purpose. Most carry correct checksums, because a decoder that only ever sees
+/// random bytes is stopped by the CRC and the rest of it is never reached.
+namespace durq.log.fuzz_tests
+
+/// Numbers near the edges of what fits.
+priv fn number(mut t: std.Tape) -> u64 {
+    match t.pick(6) {
+        0 => t.pick(4),
+        1 => std.u64.MAX - t.pick(3),
+        2 => 4294967295 - t.pick(3),
+        3 => 9223372036854775807 + t.pick(3),
+        _ => 1 + t.pick(12),
+    }
+}
+
+priv fn short(mut t: std.Tape) -> u32 { std.num.min(number(mut t), 4294967295).to_u32() }
+
+priv fn text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(5) { out.push(["a", "b", ":", "1", "é", "\n"][t.pick(6)]) }
+    out
+}
+
+priv fn bytes(mut t: std.Tape, most: u64) -> Vec<u8> { [t.pick(256).to_u8() for _ in 0..t.pick(most + 1)] }
+
+priv fn record(mut t: std.Tape) -> durq.core.Record {
+    let id = number(mut t)
+    let run_at = number(mut t).to_i64()
+    match t.pick(8) {
+        0 | 1 => durq.core.Record.Enqueue { id, queue: text(mut t), payload: bytes(mut t, 20), run_at, max_attempts: short(mut t), key: text(mut t) },
+        2 => durq.core.Record.Lease { id, attempt: short(mut t) },
+        3 => durq.core.Record.Ack { id, attempt: short(mut t) },
+        4 => durq.core.Record.Nack { id, attempt: short(mut t), run_at },
+        5 => durq.core.Record.Dead { id, attempt: short(mut t) },
+        6 => durq.core.Record.Revive { id, attempts: short(mut t), run_at },
+        _ => durq.core.Record.Drop { id, attempt: short(mut t) },
+    }
+}
+
+/// Fills in a frame's length and checksum again after its contents were changed.
+priv fn reseal(mut b: Vec<u8>, at: u64, end: u64) {
+    b.put_u32_le(at, (end - at - durq.log.FRAME_HEAD).to_u32())
+    let crc = std.hash.crc32c(b.view_of()[at + durq.log.FRAME_HEAD..end])
+    b.put_u32_le(at + 4, crc)
+}
+
+/// Where each good frame starts and ends.
+priv fn frames(b: [u8], from: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = from
+    while at < b.len() {
+        let f: Result<durq.log.Frame, durq.log.Torn> = try durq.log.frame_at(b, at)
+        let .Ok(f) = f else { break }
+        out.push((at, f.end))
+        at = f.end
+    }
+    out
+}
+
+test "any record reads back as it was written" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40u64 {
+        let r = record(mut t)
+        let out = bytes(mut t, 9)
+        let at = out.len()
+        durq.log.encode(mut out, r)
+        let f = durq.log.frame_at(out, at)?
+        assert f.end == out.len()
+        assert durq.log.decode(out, f)? == r
+    }
+}
+
+test "a well-sealed frame of nonsense is refused or means one record" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60u64 {
+        let out: Vec<u8> = []
+        if t.pick(2) == 0 {
+            let at = durq.log.begin(mut out, t.pick(24).to_u8())
+            out.push_bytes(bytes(mut t, 60))
+            durq.log.seal(mut out, at)
+        } else {
+            durq.log.encode(mut out, record(mut t))
+            for _ in 0..1 + t.pick(3) { out[8 + t.pick(out.len() - 8)] = t.pick(256).to_u8() }
+            reseal(mut out, 0, out.len())
+        }
+        let f = durq.log.frame_at(out, 0)?
+        let got: Result<durq.core.Record, durq.log.Torn> = try durq.log.decode(out, f)
+        if got is .Ok(r) {
+            let again: Vec<u8> = []
+            durq.log.encode(mut again, r)
+            assert durq.log.decode(again, durq.log.frame_at(again, 0)?)? == r
+        }
+    }
+}
+
+/// A state reached by random but sensible use, with deadlines and all phases.
+priv fn used(mut t: std.Tape) -> durq.core.Machine fails { durq.core.BadRecord } {
+    let m = durq.core.Machine.new()
+    let log: Vec<durq.core.Record> = []
+    let held: Vec<durq.core.Token> = []
+    let mono: u64 = 0
+    for _ in 0..t.pick(40) {
+        mono += t.pick(3)
+        let now = durq.core.Now { mono, wall: mono.to_i64(), random: t.pick(1000) }
+        try {
+            match t.pick(7) {
+                0 | 1 | 2 => { let _ = m.enqueue_once(text(mut t), text(mut t), bytes(mut t, 12), t.pick(50).to_i64(), 1 + t.pick(3).to_u32(), mut log)? },
+                3 => { for l in m.lease(text(mut t), 1 + t.pick(3), t.pick(9), now, mut log)? { held.push(l.token) } },
+                4 => { if held.len() > 0 { m.ack(held[t.pick(held.len())], now, mut log)? } },
+                5 => { if held.len() > 0 { m.nack(held[t.pick(held.len())], .Some(t.pick(5)), now, mut log)? } },
+                _ => m.revive(1 + t.pick(8), 1, now, mut log)?,
+            }
+        } catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
+    }
+    m
+}
+
+test "a snapshot of any state reads back as that state" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8u64 {
+        let m = used(mut t)?
+        let lsn = 1000 + number(mut t) % 1099511627776
+        let b = durq.log.encode_snapshot(m.state, lsn)
+        let back = durq.log.decode_snapshot(b, lsn)?
+        assert durq.log.encode_snapshot(back, lsn) == b
+        for j in back.jobs.keys() { assert back.jobs.get_view(j) is .Some(_) }
+        for q in m.state.lanes.keys() { assert lane(back, q) == lane(m.state, q) }
+        assert back.live_bytes == m.state.live_bytes && back.next_id == m.state.next_id
+        assert (try durq.log.decode_snapshot(b, lsn + 1)) is .Err(_)
+    }
+}
+
+priv fn lane(s: durq.core.State, q: str) -> durq.core.Stats {
+    match s.lanes.get_view(q) { .Some(l) => l.stats, .None => durq.core.Stats { ready: 0, leased: 0, dead: 0, done: 0 } }
+}
+
+/// Changes the contents of one frame and makes every checksum right again.
+priv fn forge(mut b: Vec<u8>, from: u64, mut t: std.Tape) {
+    let all = frames(b, from)
+    if all.len() == 0 { return }
+    let (at, end) = all[t.pick(all.len())]
+    let body = at + durq.log.FRAME_HEAD + 1
+    match t.pick(4) {
+        // A field set to an extreme. Most fields start at a multiple of 4.
+        0 | 1 => {
+            let to = body + 4 * t.pick((end - body) / 4 + 1)
+            for i in 0..(if t.pick(2) == 0 { 4u64 } else { 8 }) { if to + i < end { b[to + i] = 255 } }
+        },
+        2 => b[body - 1] = t.pick(22).to_u8(),
+        _ => if end > body { b[body + t.pick(end - body)] = t.pick(256).to_u8() },
+    }
+    reseal(mut b, at, end)
+}
+
+test "a forged snapshot is refused or gives a state that works" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12u64 {
+        let m = used(mut t)?
+        let b = durq.log.encode_snapshot(m.state, 500)
+        b.truncate(b.len() - 4)
+        for _ in 0..1 + t.pick(2) { forge(mut b, 0, mut t) }
+        let crc = std.hash.crc32c(b)
+        b.push_u32_le(crc)
+        let got: Result<durq.core.State, durq.log.Torn> = try durq.log.decode_snapshot(b, 500)
+        if move got is .Ok(s) {
+            // What it holds can be written down and read again, and worked on.
+            let again = durq.log.encode_snapshot(s, 500)
+            assert durq.log.encode_snapshot(durq.log.decode_snapshot(again, 500)?, 500) == again
+            s.end_leases()
+            work(durq.core.Machine { state: move s, canary: .None })?
+        }
+    }
+}
+
+/// Every operation on whatever is there. None may find the state broken.
+priv fn work(move m: durq.core.Machine) fails { durq.core.BadRecord } {
+    let log: Vec<durq.core.Record> = []
+    let now = durq.core.Now { mono: 1, wall: std.i64.MAX, random: 7 }
+    for q in m.state.lanes.keys() {
+        for l in m.lease(q, 50, 10, now, mut log)? {
+            m.nack(l.token, .Some(0), now, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
+        }
+    }
+    for id in m.state.jobs.keys() {
+        m.revive(id, 1, now, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
+        m.drop_job(id, now, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
+    }
+    let _ = m.enqueue("a", [1u8], 0, 1, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => 0 }
+}
+
+// ---- Whole directories ----
+
+priv fn small() -> durq.Config { durq.Config { segment_bytes: 260, compact_min_bytes: 900 } }
+
+/// A queue used for a while on the simulated disk.
+priv fn history(mut t: std.Tape) needs { durq.Disk, durq.Clock, durq.Random, durq.DiskCtl } fails { durq.IoError, durq.log.Corrupt, durq.QueueFailed } {
+    for _ in 0..1 + t.pick(2) {
+        let q = durq.Queue.open("/q", small())?
+        defer q.abandon()
+        for _ in 0..t.pick(25) { use_once(q, mut t)? }
+        durq.DiskCtl.restart()
+    }
+}
+
+priv fn use_once(q: durq.Queue, mut t: std.Tape) needs { durq.Disk, durq.Clock, durq.Random } fails { durq.QueueFailed } {
+    try {
+        match t.pick(7) {
+            0 | 1 | 2 => { let _ = q.enqueue("a", bytes(mut t, 30), durq.EnqueueOpts { run_at: .Some(0), max_attempts: 1 + t.pick(3).to_u32(), dedupe_key: .Some(text(mut t)) })? },
+            3 => { let _ = q.lease("a", 1 + t.pick(3), 1000000000)? },
+            4 => q.ack(durq.core.Token { id: 1 + t.pick(8), attempt: 1 })?,
+            5 => q.nack(durq.core.Token { id: 1 + t.pick(8), attempt: 1 }, .Some(0))?,
+            _ => if t.pick(3) == 0 { q.compact()? } else { q.revive(1 + t.pick(8), 1)? },
+        }
+    } catch { durq.QueueFailed {} => fail durq.QueueFailed {}, _ => {} }
+}
+
+priv fn rewrite(path: str, b: [u8]) needs { durq.Disk } fails { durq.IoError } {
+    durq.Disk.remove(path) catch { _ => {} }
+    let f = durq.Disk.open_append(path)?
+    defer durq.Disk.close(f)
+    durq.Disk.append(f, b)?
+    durq.Disk.sync(f)?
+    durq.Disk.sync_dir("/q")?
+}
+
+/// One thing wrong with the directory.
+priv fn spoil(mut t: std.Tape) needs { durq.Disk } fails { durq.IoError } {
+    let names: Vec<str> = [n.clone() for n in durq.Disk.list("/q")? if n.ends_with(".seg") || n.ends_with(".snap")]
+    if names.len() == 0 { return }
+    let name = names[t.pick(names.len())]
+    let snap = name.ends_with(".snap")
+    let b = durq.Disk.read_all("/q/$name")?
+    match t.pick(7) {
+        0 => b = bytes(mut t, 80),
+        1 => b.truncate(t.pick(b.len() + 1)),
+        2 => b.push_bytes(bytes(mut t, 40)),
+        3 => { durq.Disk.remove("/q/$name")?; return },
+        4 => { rewrite("/q/${if snap { durq.log.snapshot_name(number(mut t)) } else { durq.log.segment_name(number(mut t)) }}", b)?; return },
+        5 => if b.len() > 0 { b[t.pick(b.len())] = t.pick(256).to_u8() },
+        _ => {
+            if snap { b.truncate(less(b.len(), 4)) }
+            forge(mut b, if snap { 0u64 } else { 16 }, mut t)
+            if snap { let crc = std.hash.crc32c(b); b.push_u32_le(crc) }
+        },
+    }
+    rewrite("/q/$name", b)?
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn image() -> Option<Vec<u8>> needs { durq.Disk } fails { durq.IoError, durq.QueueFailed } {
+    try {
+        let q = durq.Queue.open("/q", small())?
+        defer q.abandon()
+        .Some(q.image())
+    } catch { durq.log.Corrupt { .. } => .None, _ => ? }
+}
+
+/// Recovery may refuse a spoiled directory. If it does not, what it opens must be a working queue that
+/// is the same when opened again, now or after more work.
+test "recovery from arbitrary bytes refuses or gives a queue that works" (seed: u64, mut t: std.Tape) {
+    for _ in 0..6u64 {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            history(mut t)?
+            for _ in 0..1 + t.pick(3) { spoil(mut t)? }
+            durq.DiskCtl.restart()
+            let first = image()?
+            if first is .Some(a) {
+                durq.DiskCtl.crash(t.pick(1000))
+                assert image()? == .Some(a.clone())
+                durq.DiskCtl.restart()
+                {
+                    let q = durq.Queue.open("/q", small())?
+                    defer q.abandon()
+                    for _ in 0..12u64 { use_once(q, mut t)? }
+                }
+                durq.DiskCtl.restart()
+                let b = image()?
+                assert b is .Some(_)
+                assert image()? == b
+            }
+        }
+    }
+}

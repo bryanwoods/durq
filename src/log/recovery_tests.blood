@@ -108,6 +108,48 @@ test "no single damaged byte ever goes unnoticed" {
     }
 }
 
+/// The limit of what recovery can tell, written down. Damage is noticed by the good batch after it. Where
+/// it runs from some point to the end of the newest segment there is none, however many batches it
+/// covers, and a file cut short between two batches shows nothing at all. Within one segment only: any
+/// segment before the newest is known to be complete.
+test "damage that reaches the end of the log passes for an unfinished write" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        {
+            let q = durq.Queue.open("/q", durq.Config {})?
+            defer q.abandon()
+            for i in 0..4u64 { let _ = q.enqueue("a", [i.to_u8()], durq.EnqueueOpts {})? }
+        }
+        durq.DiskCtl.restart()
+        let path = "/q/${durq.log.segment_name(1)}"
+        let b = durq.Disk.read_all(path)?
+        let batch = (b.len() - durq.log.SEGMENT_HEAD) / 4
+        for kept in 0..4u64 {
+            let end = durq.log.SEGMENT_HEAD + kept * batch
+            for garbage in [false, true] {
+                let before = durq.DiskCtl.save()
+                let bytes = b[0..end].to_vec()
+                if garbage { while bytes.len() < b.len() { bytes.push(165) } }
+                replace(path, bytes)?
+                assert opens()? == .Ok(kept)
+                durq.DiskCtl.restore(move before)
+                durq.DiskCtl.restart()
+            }
+        }
+        // One good batch after the damage is enough.
+        durq.DiskCtl.rot(path, durq.log.SEGMENT_HEAD + 2 * batch + 30)
+        assert opens()? is .Err(_)
+    }
+}
+
+priv fn replace(path: str, b: [u8]) needs { durq.Disk } fails { durq.IoError } {
+    durq.Disk.remove(path)?
+    let f = durq.Disk.open_append(path)?
+    defer durq.Disk.close(f)
+    durq.Disk.append(f, b)?
+    durq.Disk.sync(f)?
+    durq.Disk.sync_dir("/q")?
+}
+
 /// A payload may hold anything, including a piece of a durq log.
 test "a log stored inside a payload does not look like a batch" {
     provide { durq.SimDisk(), durq.SimTime() } {

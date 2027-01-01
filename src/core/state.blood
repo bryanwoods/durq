@@ -5,6 +5,9 @@ namespace durq.core
 pub const MAX_QUEUE_NAME: u64 = 128
 pub const MAX_PAYLOAD: u64 = 1048576
 pub const MAX_KEY: u64 = 256
+/// No queue gets anywhere near this many jobs or records. A file that says otherwise is not ours, and
+/// counting on from there could overflow.
+pub const MAX_COUNT: u64 = 9223372036854775807
 
 @derive(Copy, Eq, Show)
 pub enum Phase { Ready, Leased, Dead }
@@ -123,7 +126,9 @@ priv fn shift(mut s: State, id: u64, phase: Phase, attempt: u32, run_at: i64, de
 
 /// Adds a job as it stands, for `Enqueue` and for loading a snapshot.
 pub fn State.adopt(mut s: State, move j: Job) fails { BadRecord } {
-    if s.jobs.contains(j.id) || j.max_attempts == 0 { fail BadRecord { id: j.id } }
+    // A ready job can be leased once more, and every other job has been leased before.
+    let possible = match j.phase { .Ready => j.attempt < j.max_attempts, .Leased | .Dead => j.attempt > 0 && j.attempt <= j.max_attempts }
+    if s.jobs.contains(j.id) || !possible { fail BadRecord { id: j.id } }
     if !j.key.is_empty() {
         let name = key_name(j.queue, j.key)
         if s.keys.contains(name) { fail BadRecord { id: j.id } }
@@ -154,7 +159,7 @@ pub fn State.set_done(mut s: State, queue: str, done: u64) {
 pub fn State.apply(mut s: State, r: Record) fails { BadRecord } {
     match r {
         .Enqueue { id, queue, payload, run_at, max_attempts, key } => {
-            if id < s.next_id { fail BadRecord { id } }
+            if id < s.next_id || id >= MAX_COUNT { fail BadRecord { id } }
             s.adopt(Job {
                 id, queue: queue.clone(), key: key.clone(), payload: payload.clone(), run_at, attempt: 0,
                 max_attempts, phase: .Ready, deadline: 0,
@@ -175,7 +180,8 @@ pub fn State.apply(mut s: State, r: Record) fails { BadRecord } {
             }
         },
         .Nack { id, attempt, run_at } => {
-            if !s.holds(Token { id, attempt }) { fail BadRecord { id } }
+            let .Some(j) = s.jobs.get_view(id) else { fail BadRecord { id } }
+            if !(j.phase is .Leased) || j.attempt != attempt || attempt >= j.max_attempts { fail BadRecord { id } }
             shift(mut s, id, .Ready, attempt, run_at, 0)
         },
         .Dead { id, attempt } => {

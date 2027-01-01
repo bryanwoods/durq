@@ -52,6 +52,7 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
     let s = durq.core.State.new()
     let next_id = r.u64(body)?
     let count = r.u64(body)?
+    if r.at != r.end || lsn > durq.core.MAX_COUNT || next_id > durq.core.MAX_COUNT { fail Torn { at: 0 } }
     let at = head.end
     while at < end {
         let f = frame_at(body, at)?
@@ -59,6 +60,8 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
         match f.kind {
             T_SNAP_DONE => {
                 let done = r.u64(body)?
+                // Each finished job took at least three records.
+                if done >= lsn { fail Torn { at } }
                 s.set_done(r.text(body)?, done)
             },
             T_SNAP_JOB | T_SNAP_JOB_KEYED => {
@@ -72,11 +75,13 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
                 let queue = r.text(body)?
                 let payload = r.bytes(body)?
                 let key = if f.kind == T_SNAP_JOB_KEYED { r.text(body)? } else { "" }
+                if id >= next_id { fail Torn { at } }
                 let job = durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 0 }
                 s.adopt(move job) catch { _ => fail Torn { at } }
             },
             _ => fail Torn { at },
         }
+        if r.at != r.end { fail Torn { at } }
         at = f.end
     }
     if s.jobs.len() != count { fail Torn { at: end } }

@@ -7,3 +7,4 @@
 *.o
 *.obj
 /durq
+__pycache__/
