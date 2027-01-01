@@ -38,6 +38,7 @@ pub struct Threads {
     /// Whether the injected fault stopped the queue.
     pub failed: bool,
     pub compactions: u64,
+    pub commits: u64,
 }
 
 pub struct ThreadPlan {
@@ -171,11 +172,11 @@ pub fn run_threads(p: ThreadPlan) -> Threads needs { std.tasks.Tasks, std.sys.Cl
         let calls: Vec<Call> = []
         for part in move parts { for c in move part { calls.push(move c) } }
         let failed = q.failure() is .Some(_)
-        let compactions = q.gauges().compactions
+        let (compactions, commits) = (q.gauges().compactions, q.gauges().commits)
         q.abandon()
         let events = durq.DiskCtl.events()
         // With a bug planted the log may not open again. The events are what matters then.
-        if !(p.canary is .None) { return Threads { calls: move calls, events: move events, after: [], failed, compactions } }
+        if !(p.canary is .None) { return Threads { calls: move calls, events: move events, after: [], failed, compactions, commits } }
         durq.DiskCtl.crash(p.seed)
         let again = durq.Queue.open(DIR, durq.Config {})?
         let after: Vec<(u64, u32, bool)> = []
@@ -186,6 +187,6 @@ pub fn run_threads(p: ThreadPlan) -> Threads needs { std.tasks.Tasks, std.sys.Cl
             .None
         }
         again.abandon()
-        Threads { calls: move calls, events: move events, after: move after, failed, compactions }
+        Threads { calls: move calls, events: move events, after: move after, failed, compactions, commits }
     }
 }

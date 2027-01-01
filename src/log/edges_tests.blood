@@ -123,3 +123,8 @@ test "only our own file names are read" {
     assert durq.log.segment_head_ok(durq.log.segment_head(5), 5) && !durq.log.segment_head_ok(durq.log.segment_head(5), 6)
     assert !durq.log.segment_head_ok(durq.log.segment_head(5).view_of()[0..15], 5)
 }
+
+test "files are found in any order" {
+    let (a, b, c, d) = (durq.log.segment_name(10), durq.log.segment_name(9), durq.log.snapshot_name(10), durq.log.snapshot_name(9))
+    assert durq.log.survey([a, c, "LOCK", b, d]) == ([9u64, 10], [9u64, 10])
+}

@@ -192,3 +192,33 @@ test "a leader holds the batch open for its time, in eight steps, unless it is f
         }
     }
 }
+
+test "a tick notices space that was freed or taken" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config {})?
+        defer q.abandon()
+        durq.DiskCtl.resize(5000)
+        q.tick()?
+        let free = q.gauges().free_bytes
+        assert free <= 5000
+        durq.DiskCtl.resize(9000)
+        q.tick()?
+        assert q.gauges().free_bytes == free + 4000
+    }
+}
+
+test "a record is durable after its commit and not before" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config {})?
+        defer q.abandon()
+        let one = q.submit_enqueue("q", [], durq.EnqueueOpts {})?
+        assert !q.is_durable(one.lsn)?
+        q.commit()?
+        assert q.is_durable(one.lsn)? && !q.is_durable(one.lsn + 1)?
+        let two = q.submit_enqueue("q", [], durq.EnqueueOpts {})?
+        durq.DiskCtl.arm(.Sync, 0)
+        assert (try q.commit()) is .Err(_)
+        assert q.is_durable(one.lsn)? && (try q.is_durable(two.lsn)) is .Err(_)
+        assert durq.EnqueueOpts {}.max_attempts == 5
+    }
+}

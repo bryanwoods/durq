@@ -137,3 +137,8 @@ test "equal states have equal snapshots, whatever order they were built in" {
     for q in ["y", "x"] { b.set_done(q, 2) }
     assert durq.log.encode_snapshot(a, 9) == durq.log.encode_snapshot(b, 9)
 }
+
+test "one random draw is spread over many jobs" {
+    assert durq.core.mix(1, 2) == 7727250483648783541 && durq.core.mix(0, 1) == 8027708214854509594
+    assert durq.core.mix(std.u64.MAX, 7) == 12965054716161106711
+}

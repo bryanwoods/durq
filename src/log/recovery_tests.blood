@@ -296,3 +296,19 @@ test "a segment numbered past any possible log refuses to open" {
         assert opens()? == .Err(durq.log.Corrupt { file: durq.log.segment_name(first), why: "no log is this long" })
     }
 }
+
+/// One byte of damage is enough to tell, if a batch in its proper place follows.
+test "a batch right after one bad byte shows damage" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        add([1u8])?
+        let name = durq.log.segment_name(1)
+        let bytes = durq.Disk.read_all("/q/$name")?
+        let at = bytes.len()
+        bytes.push(9)
+        durq.log.mark(mut bytes, at + 1, 2)
+        replace("/q/$name", bytes)?
+        let r = durq.log.inspect("/q", false)?
+        assert r.problems.len() == 1 && r.torn_tail is .None
+        assert opens()? is .Err(_)
+    }
+}

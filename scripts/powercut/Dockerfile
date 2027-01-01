@@ -5,5 +5,5 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     qemu-system-arm qemu-system-x86 ipxe-qemu seabios >/dev/null \
  && apt-get install -y -qq --no-install-recommends linux-image-$(dpkg --print-architecture) >/dev/null
 COPY install.sh /install.sh
-RUN sh /install.sh --version 0.0.29
+RUN sh /install.sh --version 0.0.30
 ENV PATH=/root/.blood/bin:$PATH

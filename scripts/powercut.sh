@@ -6,6 +6,6 @@ set -eu
 cd "$(dirname "$0")/.."
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.sh -o "$context/install.sh"
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o "$context/install.sh"
 docker build -q -t durq-powercut -f scripts/powercut/Dockerfile "$context" > /dev/null
 docker run --rm -v "$PWD:/src:ro" durq-powercut sh /src/scripts/powercut/inside.sh "${1:-100}" "${2:-4}"

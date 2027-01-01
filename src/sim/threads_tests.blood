@@ -179,3 +179,17 @@ test "a compaction beside the leader leaves nobody asleep" {
         }
     }
 }
+
+/// Nothing goes wrong if every caller leads its own commit, except that each then pays for an fsync.
+@tag("threads")
+test "callers share commits" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let (calls, commits): (u64, u64) = (0, 0)
+        for n in 0..10u64 {
+            let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: n, threads: 8, plain: true })?
+            calls += r.calls.len()
+            commits += r.commits
+        }
+        assert calls == 960 && commits * 2 < calls
+    }
+}
