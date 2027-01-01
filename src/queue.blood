@@ -164,8 +164,8 @@ priv fn needed(s: Mem, cfg: Config, more: u64) -> u64 {
         + less(live, s.snap_bytes)
         // One batch may overshoot: every lease can run out at once, at under half a job's size each.
         + live / 2
-        // Recovery copies the last segment.
-        + std.num.max(s.tail_len, std.num.min(cfg.segment_bytes, log))
+        // Recovery copies the last segment, then perhaps the snapshot: the next one or the one there.
+        + std.num.max(std.num.max(s.tail_len, std.num.min(cfg.segment_bytes, log)), std.num.max(live, s.snap_bytes))
         + 4 * (s.batch.len() + more + durq.log.MARK)
         + cfg.reserve_bytes
 }

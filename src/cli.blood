@@ -47,6 +47,7 @@ priv struct SimArgs {
     @cli.Command(help: "plant every known bug in turn; each must be caught") canaries: bool,
     @cli.Command(help: "run every seed twice and compare the runs") twice: bool,
     @cli.Command(default: "0", value_name: "N", help: "threads (0 = one per core)") jobs: u64,
+    @cli.Command(help: "with --seed, print every event as JSON, for spec/trace.py") events: bool,
     @cli.Command(default: "failures", value_name: "DIR", help: "where to write shrunk failures") out: str,
 }
 
@@ -123,6 +124,12 @@ priv fn simulate(a: SimArgs) -> u8
         return if durq.sim.run(r.seed, r.keep, r.canary, false).violation is .Some(_) { 1 } else { 0 }
     }
     if a.seed is .Some(seed) {
+        if a.events {
+            // With a bug planted, run on until an answer is wrong.
+            let r = durq.sim.run_with(seed, durq.sim.first(a.steps), canary, canary is .None, false, true)
+            for l in r.events { say(l)? }
+            return if r.violation is .Some(_) { 1 } else { 0 }
+        }
         let r = durq.sim.run(seed, durq.sim.first(a.steps), canary, true)
         for l in r.trace { say(l)? }
         say("hash ${r.hash}, ${r.tally}")?

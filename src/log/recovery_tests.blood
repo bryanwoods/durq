@@ -148,7 +148,7 @@ test "after a failed fsync every call is refused and nothing more is written" {
     provide { durq.SimDisk(), durq.SimTime() } {
         let q = durq.Queue.open("/q", small())?
         defer q.abandon()
-        durq.DiskCtl.arm(.Sync)
+        durq.DiskCtl.arm(.Sync, 0)
         let first: Result<u64, durq.QueueFailed> = try { .Ok(q.enqueue("a", [1u8], durq.EnqueueOpts {})?.id) } catch {
             durq.QueueFailed {} => .Err(durq.QueueFailed {}),
             _ => .Ok(0),
@@ -159,6 +159,30 @@ test "after a failed fsync every call is refused and nothing more is written" {
         assert (try q.commit()) is .Err(_)
         assert (try q.compact()) is .Err(_)
         assert durq.DiskCtl.changes() == writes
+    }
+}
+
+/// BUGS.md #5. The fsync that should make a snapshot's name durable fails and loses the rename, and only
+/// the process restarts. The snapshot is there to read, but it is not safe to delete what it replaces.
+test "a snapshot whose name may not be durable does not replace the log" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        durq.DiskCtl.restart()
+        {
+            let q = durq.Queue.open("/q", small())?
+            defer q.abandon()
+            // The first directory sync is for the new segment.
+            durq.DiskCtl.arm(.SyncDirDropsData, 1)
+            assert (try q.compact()) is .Err(_)
+        }
+        durq.DiskCtl.restart()
+        assert opens()? == .Ok(8)
+        for seed in 0..32u64 {
+            let before = durq.DiskCtl.save()
+            durq.DiskCtl.crash(seed)
+            assert opens()? == .Ok(8)
+            durq.DiskCtl.restore(move before)
+        }
     }
 }
 

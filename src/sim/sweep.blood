@@ -23,11 +23,11 @@ pub fn sweep(
         let i = j
         while i < count {
             let seed = start + i
-            let r = run_with(seed, keep, canary, look_inside, false)
+            let r = run_with(seed, keep, canary, look_inside, false, false)
             out.seeds += 1
             out.tally.add(r.tally)
             if r.violation is .Some(v) { out.failed.push((seed, v.clone())); if stop { break } }
-            else if twice && run_with(seed, keep, canary, look_inside, false).hash != r.hash {
+            else if twice && run_with(seed, keep, canary, look_inside, false, false).hash != r.hash {
                 out.failed.push((seed, Violation { id: "determinism", why: "two runs of one seed gave different hashes", step: steps }))
                 if stop { break }
             }

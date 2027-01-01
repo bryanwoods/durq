@@ -1,0 +1,18 @@
+replay: durq sim --replay sim1:104:trust-snapshot-name:872,874,903,911-912,942-943
+broke:  I1, cannot reopen: wal-00000000000000000002.seg: records from 1 are missing before it
+shrunk: 7 steps to 7 in 0 runs
+
+steps
+  872: the disk will fail: Fault.SyncDirDropsData, after 1 more
+  874: enqueue on q1, 25 bytes, due in 2 s, 4 attempts, key k1
+  903: compact, and the power goes after 13 disk operations
+      the queue failed: sync_dir /q: injected: I/O error, changes dropped
+  911: the free disk space changes
+  912: worker 0 acks
+  942: worker 2 acks
+      recovered up to record 2 (acknowledged 2, issued 2)
+  943: power loss
+  VIOLATION I1: cannot reopen: wal-00000000000000000002.seg: records from 1 are missing before it
+
+disk
+  wal-00000000000000000002.seg: 0 records from 2, 16 bytes, ok

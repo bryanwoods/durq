@@ -56,12 +56,12 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
     // replaced are gone, the gap in LSNs below is an error.
     let state = durq.core.State.new()
     let base: u64 = 1
-    let snap_bytes: u64 = 0
+    let snapshot: Vec<u8> = []
     for i in 0..snapshots.len() {
         let lsn = snapshots[snapshots.len() - 1 - i]
         let bytes = durq.Disk.read_all("$dir/${snapshot_name(lsn)}")?
         let got: Result<durq.core.State, Torn> = try decode_snapshot(bytes, lsn)
-        if move got is .Ok(s) { state = move s; base = lsn; snap_bytes = bytes.len(); break }
+        if move got is .Ok(s) { state = move s; base = lsn; snapshot = move bytes; break }
     }
 
     // A last segment with no complete header was being created when the crash hit. Its header is
@@ -156,23 +156,30 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
             durq.Disk.sync(f)?
             f
         } else {
-            rewrite_tail(dir, path, last_bytes.view_of()[0..good])?
+            rewrite(dir, path, last_bytes.view_of()[0..good])?
         }
     }
     errdefer durq.Disk.close(tail)
     // Files the snapshot made redundant, if a crash interrupted their removal.
-    let stale = false
-    for i in 0..start { durq.Disk.remove("$dir/${segment_name(segments[i])}")?; stale = true }
-    for s in snapshots { if s != base { durq.Disk.remove("$dir/${snapshot_name(s)}")?; stale = true } }
-    if stale { durq.Disk.sync_dir(dir)? }
-    Recovered { state, next_lsn: lsn, tail, tail_len: good, wal_bytes, snap_bytes }
+    let stale = [segment_name(l) for l in segments.view_of()[0..start]]
+    for l in snapshots { if l != base { stale.push(snapshot_name(l)) } }
+    if stale.len() > 0 {
+        // The rename that gave the snapshot its name may be visible and still be lost, if the fsync of the
+        // directory failed and only the process restarted. Without it the log needs these files.
+        if base != 1 && !(canary is .TrustSnapshotName) {
+            durq.Disk.close(rewrite(dir, "$dir/${snapshot_name(base)}", snapshot)?)
+        }
+        for n in stale { durq.Disk.remove("$dir/$n")? }
+        durq.Disk.sync_dir(dir)?
+    }
+    Recovered { state, next_lsn: lsn, tail, tail_len: good, wal_bytes, snap_bytes: snapshot.len() }
 }
 
-/// Writes the valid part of the last segment to a new file and swaps it in, rather than truncating in
-/// place. If an fsync failed and only the process restarted, the kernel can still serve pages it
-/// never wrote and now thinks are clean; another fsync of that file would succeed without writing
-/// them. New pages have no such history.
-priv fn rewrite_tail(dir: str, path: str, bytes: [u8]) -> durq.FileId needs { durq.Disk } fails { durq.IoError } {
+/// Writes `bytes` to a new file and swaps it in for `path`, rather than changing or trusting the one that
+/// is there. If an fsync failed and only the process restarted, the kernel can still serve pages it never
+/// wrote and now thinks are clean; another fsync of that file would succeed without writing them. New
+/// pages have no such history.
+priv fn rewrite(dir: str, path: str, bytes: [u8]) -> durq.FileId needs { durq.Disk } fails { durq.IoError } {
     let tmp = "$path.tmp"
     let f = durq.Disk.open_append(tmp)?
     errdefer durq.Disk.close(f)

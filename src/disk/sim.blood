@@ -6,12 +6,12 @@
 /// - At a crash a file keeps its durable bytes plus some prefix of its pending writes, and the last
 ///   surviving chunk may be garbage, as a torn sector is.
 /// - A failed `sync` may also drop the pending writes. The live file still shows them and later syncs
-///   succeed without writing them, which is what Linux did to PostgreSQL ("fsyncgate").
+///   succeed without writing them, which is what Linux did to PostgreSQL ("fsyncgate"). A failed
+///   `sync_dir` may do the same to creates, renames and removals.
 namespace durq
 
 @derive(Copy, Eq, Show)
-pub enum Fault { Append, Sync, SyncDropsData, Rename, SyncDir }
-
+pub enum Fault { Append, Sync, SyncDropsData, Rename, SyncDir, SyncDirDropsData, Open, Remove }
 
 priv struct Write { priv at: u64, priv bytes: Vec<u8>, priv cut: bool }
 
@@ -32,7 +32,8 @@ pub struct SimImage {
     /// Inode behind each open file; `.None` once closed or cut off by a restart.
     priv open: Vec<Option<u64>>,
     priv locked: Option<u64>,
-    priv armed: Option<Fault>,
+    /// The fault to come, and how many operations of its kind succeed first.
+    priv armed: Option<(Fault, u64)>,
     /// Mutating operations left before the power goes, and whether the last one lands first.
     priv cut: Option<(u64, bool)>,
     priv off: bool,
@@ -40,12 +41,18 @@ pub struct SimImage {
     priv changes: u64,
     /// How many bytes of files fit.
     priv capacity: u64,
+    /// Bytes of removed files whose removal was then lost. They come back at a crash, into space that
+    /// was reported free. No program could allow for that, so they get room of their own.
+    priv ghosts: u64,
+    /// One JSON object per change to the disk, and whatever the harness adds. See spec/README.md.
+    priv recording: bool,
+    priv events: Vec<str>,
 }
 
 /// The simulator's handle on the disk. Production code never sees it.
 pub shareable service DiskCtl {
-    /// Fails the next operation of that kind.
-    fn arm(f: Fault);
+    /// Fails one operation of that kind, after letting `skip` of them through.
+    fn arm(f: Fault, skip: u64);
     /// Cuts the power at the `n`th mutating operation from now.
     fn cut_after(n: u64, lands: bool);
     /// Withdraws any fault still waiting to happen. Answers whether there was one.
@@ -62,6 +69,11 @@ pub shareable service DiskCtl {
     fn changes() -> u64;
     /// Sets how many bytes of files fit.
     fn resize(capacity: u64);
+    /// Starts keeping events.
+    fn record();
+    /// Adds an event.
+    fn say(line: str);
+    fn events() -> Vec<str>;
     /// Flips one byte of a file at rest, at offset `at`.
     fn rot(path: str, at: u64);
 }
@@ -69,8 +81,32 @@ pub shareable service DiskCtl {
 priv fn image_new() -> std.sync.Shared<std.sync.Mutex<SimImage>> {
     std.sync.Shared.new_mutex(SimImage {
         inodes: [], live: Map.new(), durable: Map.new(), dir_ops: [], open: [], locked: .None,
-        armed: .None, cut: .None, off: false, changes: 0, capacity: std.u64.MAX,
+        armed: .None, cut: .None, off: false, changes: 0, capacity: std.u64.MAX, ghosts: 0, recording: false, events: [],
     })
+}
+
+pub fn hex(b: [u8]) -> str {
+    let out = ""
+    for x in b { out.push(std.text.fmt_hex_u64(x.to_u64(), 2)) }
+    out
+}
+
+priv fn tell(mut d: SimImage, line: str) { if d.recording { d.events.push(line.clone()) } }
+
+/// The name reads find inode `ino` under.
+priv fn name_of(d: SimImage, ino: u64) -> str {
+    for p in d.live.keys_view() { if d.live.lookup(p) == .Some(ino) { return p.clone() } }
+    ""
+}
+
+priv fn tell_file(mut d: SimImage, op: str, ino: u64, bytes: [u8], how: str) {
+    if !d.recording { return }
+    let line = "{\"e\":\"$op\",\"p\":\"${name_of(d, ino)}\",\"hex\":\"${hex(bytes)}\",\"how\":\"$how\"}"
+    tell(mut d, line)
+}
+
+priv fn tell_name(mut d: SimImage, op: str, path: str, to: str, how: str) {
+    if d.recording { tell(mut d, "{\"e\":\"$op\",\"p\":\"$path\",\"to\":\"$to\",\"how\":\"$how\"}") }
 }
 
 priv fn bad(op: str, path: str, why: str) -> IoError { IoError { op: op.clone(), path: path.clone(), why: why.clone() } }
@@ -98,13 +134,17 @@ priv fn after(d: SimImage, cut: bool, op: str, path: str) fails { IoError } {
 }
 
 priv fn fires(mut d: SimImage, f: Fault) -> bool {
-    if d.armed is .Some(a) && a == f { d.armed = .None; true } else { false }
+    let .Some(a) = d.armed else { return false }
+    if a.0 != f { return false }
+    d.armed = if a.1 > 0 { .Some((f, a.1 - 1)) } else { .None }
+    a.1 == 0
 }
 
 priv fn room(d: SimImage) -> u64 {
     let used: u64 = 0
     for i in d.live.values_view() { used += d.inodes[i].live.len() }
-    if used >= d.capacity { 0 } else { d.capacity - used }
+    let all = if d.ghosts > std.u64.MAX - d.capacity { std.u64.MAX } else { d.capacity + d.ghosts }
+    if used >= all { 0 } else { all - used }
 }
 
 priv fn inode(d: SimImage, f: FileId, op: str) -> u64 fails { IoError } {
@@ -166,6 +206,12 @@ priv fn lose_power(mut d: SimImage, seed: u64) {
     d.live = d.durable.clone()
     forget_files(mut d)
     drop_process(mut d)
+    if d.recording {
+        let names = d.live.keys()
+        names.sort()
+        let all = [ "[\"$n\",\"${hex(d.inodes[d.live.lookup(n) ?? 0].live)}\"]" for n in names ]
+        tell(mut d, "{\"e\":\"power\",\"disk\":[${std.text.join(all, ",")}]}")
+    }
 }
 
 /// Frees the contents of files no name reaches. Only safe once nothing is pending or open.
@@ -203,10 +249,12 @@ pub layer SimDisk(): Disk, DiskCtl {
                 .Some(i) => i,
                 .None => {
                     let cut = step(mut d, "open", path)?
+                    if fires(mut d, .Open) { tell_name(mut d, "create", path, "", "fail"); fail bad("open", path, "injected: I/O error") }
                     let i = d.inodes.len()
                     d.inodes.push(Inode { live: [], durable: [], pending: [] })
                     d.live.insert(path.clone(), i)
                     d.dir_ops.push(.Create { path: path.clone(), ino: i })
+                    tell_name(mut d, "create", path, "", "ok")
                     after(d, cut, "open", path)?
                     i
                 },
@@ -228,6 +276,7 @@ pub layer SimDisk(): Disk, DiskCtl {
             let at = d.inodes[i].live.len()
             d.inodes[i].live.push_bytes(bytes[0..n])
             d.inodes[i].pending.push(Write { at, bytes: bytes[0..n].to_vec(), cut: false })
+            tell_file(mut d, "append", i, bytes[0..n], if failed || full { "fail" } else { "ok" })
             if failed { fail bad("append", "file ${f.raw}", "injected: no space") }
             if full { fail bad("append", "file ${f.raw}", "the disk is full") }
             after(d, cut, "append", "file ${f.raw}")?
@@ -238,14 +287,16 @@ pub layer SimDisk(): Disk, DiskCtl {
         std.sync.Shared.with_mutex(disk) { mut d =>
             let i = inode(d, f, "sync")?
             let cut = step(mut d, "sync", "file ${f.raw}")?
-            if fires(mut d, .Sync) { fail bad("sync", "file ${f.raw}", "injected: I/O error") }
+            if fires(mut d, .Sync) { tell_file(mut d, "sync", i, [], "fail"); fail bad("sync", "file ${f.raw}", "injected: I/O error") }
             if fires(mut d, .SyncDropsData) {
                 d.inodes[i].pending.clear()
+                tell_file(mut d, "sync", i, [], "drop")
                 fail bad("sync", "file ${f.raw}", "injected: I/O error, pages dropped")
             }
             let pending = std.mem.take(mut d.inodes[i].pending)
             if pending.len() > 0 { d.changes += 1 }
             for w in pending { land(mut d.inodes[i].durable, w, w.bytes.len()) }
+            tell_file(mut d, "sync", i, [], "ok")
             after(d, cut, "sync", "file ${f.raw}")?
         }
     }
@@ -292,11 +343,12 @@ pub layer SimDisk(): Disk, DiskCtl {
     fn rename(from: str, to: str) fails { IoError } {
         std.sync.Shared.with_mutex(disk) { mut d =>
             let cut = step(mut d, "rename", from)?
-            if fires(mut d, .Rename) { fail bad("rename", from, "injected: I/O error") }
+            if fires(mut d, .Rename) { tell_name(mut d, "rename", from, to, "fail"); fail bad("rename", from, "injected: I/O error") }
             let ino = d.live.lookup(from) ?? fail bad("rename", from, "not found")
             let op = DirOp.Rename { from: from.clone(), to: to.clone(), ino }
             apply_dir(mut d.live, op)
             d.dir_ops.push(move op)
+            tell_name(mut d, "rename", from, to, "ok")
             after(d, cut, "rename", from)?
         }
     }
@@ -304,10 +356,12 @@ pub layer SimDisk(): Disk, DiskCtl {
     fn remove(path: str) fails { IoError } {
         std.sync.Shared.with_mutex(disk) { mut d =>
             let cut = step(mut d, "remove", path)?
+            if fires(mut d, .Remove) { tell_name(mut d, "remove", path, "", "fail"); fail bad("remove", path, "injected: I/O error") }
             let ino = d.live.lookup(path) ?? fail bad("remove", path, "not found")
             let op = DirOp.Remove { path: path.clone(), ino }
             apply_dir(mut d.live, op)
             d.dir_ops.push(move op)
+            tell_name(mut d, "remove", path, "", "ok")
             after(d, cut, "remove", path)?
         }
     }
@@ -317,10 +371,17 @@ pub layer SimDisk(): Disk, DiskCtl {
     fn sync_dir(dir: str) fails { IoError } {
         std.sync.Shared.with_mutex(disk) { mut d =>
             let cut = step(mut d, "sync_dir", dir)?
-            if fires(mut d, .SyncDir) { fail bad("sync_dir", dir, "injected: I/O error") }
+            if fires(mut d, .SyncDir) { tell_name(mut d, "sync_dir", dir, "", "fail"); fail bad("sync_dir", dir, "injected: I/O error") }
+            if fires(mut d, .SyncDirDropsData) {
+                let ops = std.mem.take(mut d.dir_ops)
+                for op in ops { if op is .Remove { ino, .. } { d.ghosts += d.inodes[ino].live.len() } }
+                tell_name(mut d, "sync_dir", dir, "", "drop")
+                fail bad("sync_dir", dir, "injected: I/O error, changes dropped")
+            }
             let ops = std.mem.take(mut d.dir_ops)
             if ops.len() > 0 { d.changes += 1 }
             for op in ops { apply_dir(mut d.durable, op) }
+            tell_name(mut d, "sync_dir", dir, "", "ok")
             after(d, cut, "sync_dir", dir)?
         }
     }
@@ -336,7 +397,7 @@ pub layer SimDisk(): Disk, DiskCtl {
         }
     }
 
-    fn arm(f: Fault) { std.sync.Shared.with_mutex(disk) { mut d => d.armed = .Some(f) } }
+    fn arm(f: Fault, skip: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.armed = .Some((f, skip)) } }
     fn cut_after(n: u64, lands: bool) { std.sync.Shared.with_mutex(disk) { mut d => d.cut = .Some((n, lands)) } }
     fn disarm() -> bool {
         std.sync.Shared.with_mutex(disk) { mut d =>
@@ -348,13 +409,18 @@ pub layer SimDisk(): Disk, DiskCtl {
     }
     fn is_off() -> bool { std.sync.Shared.with_mutex(disk) { mut d => d.off } }
     fn crash(seed: u64) { std.sync.Shared.with_mutex(disk) { mut d => lose_power(mut d, seed) } }
-    fn restart() { std.sync.Shared.with_mutex(disk) { mut d => drop_process(mut d) } }
+    fn restart() {
+        std.sync.Shared.with_mutex(disk) { mut d => drop_process(mut d); tell(mut d, "{\"e\":\"kill\"}") }
+    }
     fn save() -> SimImage { std.sync.Shared.with_mutex(disk) { mut d => d.clone() } }
     fn restore(move i: SimImage) {
         std.sync.Shared.with_mutex(disk) { mut d => d = i.clone() }
     }
     fn resize(capacity: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.capacity = capacity } }
     fn changes() -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.changes } }
+    fn record() { std.sync.Shared.with_mutex(disk) { mut d => d.recording = true } }
+    fn say(line: str) { std.sync.Shared.with_mutex(disk) { mut d => tell(mut d, line) } }
+    fn events() -> Vec<str> { std.sync.Shared.with_mutex(disk) { mut d => d.events.clone() } }
     fn rot(path: str, at: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>
             if d.live.lookup(path) is .Some(i) && at < d.inodes[i].durable.len() {

@@ -1,6 +1,6 @@
 # Bugs
 
-Real bugs only, all written by an agent. The eleven bugs planted on purpose are listed in DESIGN.md.
+Real bugs only, all written by an agent. The twelve bugs planted on purpose are listed in DESIGN.md.
 A replay token depends on the simulator's action list, so each entry names the commit whose simulator it replays on. To see it fail, undo the fix there first.
 
 # Found by the simulator
@@ -52,6 +52,23 @@ Every batch now starts with a marker. A crash could keep the marker and lose the
 When space runs low, new jobs are refused but leases, retries and acks are not, and each adds to the log. The log was allowed to grow by twice the size of the live jobs before it was compacted, and the room kept free did not count that growth. It took 49,457 seeds to show, because the simulated disks were given too much slack.
 
 **Fix:** the room kept free now counts everything the disk must hold at the worst moment (`needed` in `src/queue.blood`). The simulator's disks are now sized to within a byte of that; the old code then fails on seed 0. Regression test: "a full queue can be worked on forever without filling the disk".
+
+# Found by model checking
+
+## 5. A snapshot could be trusted before its name was durable
+
+- **Date:** 2027-01-01
+- **Token:** `sim1:104:trust-snapshot-name:872,874,903,911-912,942-943`, on the commit that adds this entry. The planted bug `trust-snapshot-name` is the old code
+- **Invariant:** I1. In `spec/Storage.tla`, `AckedIsDurable`
+- **Trace:** 5,000 steps shrunk to 7: [failures/bug-005-seed-104.trace](failures/bug-005-seed-104.trace). TLC's own counterexample has 33 states, one failed call and one restart
+- **Written by:** agent
+- **Affected:** 1.0.0
+
+Compaction renames the snapshot into place and syncs the directory. If that fsync fails, the kernel may discard the rename while reads go on showing it. The queue stops, as it should. But if only the process restarts, recovery found the snapshot, trusted it, and deleted the segments it replaces. A power loss after that left neither the snapshot nor the segments: every job before the snapshot was lost, acknowledged or not, and the queue refused to open.
+
+The README's system model says a failed fsync may have discarded data, and the segment files were already handled that way. Directories were not. The simulator missed it for two reasons: its failed directory fsyncs never discarded anything, and an injected fault always hit the next call of its kind, so the second directory fsync of a compaction could not fail.
+
+**Fix:** before recovery deletes anything, it copies the snapshot to a new file and renames that into place, and the room kept free on the disk allows for the copy (`recover` in `src/log/recovery.blood`, `needed` in `src/queue.blood`). A first idea, renaming the snapshot away and back, was wrong: TLC found that a kill between the two renames loses the snapshot. Regression test: "a snapshot whose name may not be durable does not replace the log".
 
 # Found other ways
 

@@ -20,7 +20,8 @@ pub enum Action {
     Crash { seed: u64 },
     CrashTwice { seed: u64, after: u64 },
     Restart,
-    Arm { fault: durq.Fault },
+    /// One compaction makes several calls of each kind, so the fault may let some through first.
+    Arm { fault: durq.Fault, skip: u64 },
     CutPower { after: u64, lands: bool, seed: u64 },
     /// A compaction the power cuts short.
     CutCompact { after: u64, lands: bool, seed: u64 },
@@ -52,7 +53,7 @@ impl std.Show for Action {
             .Crash { .. } => "power loss",
             .CrashTwice { after, .. } => "power loss, then again $after disk operations into recovery",
             .Restart => "the process is killed and restarted",
-            .Arm { fault } => "the disk will fail: $fault",
+            .Arm { fault, skip } => "the disk will fail: $fault, after $skip more",
             .CutPower { after, .. } => "the power will go after $after disk operations",
             .CutCompact { after, .. } => "compact, and the power goes after $after disk operations",
             .Rot { .. } => "a byte of acknowledged data rots",
@@ -98,12 +99,15 @@ pub fn action(seed: u64, c: Climate, i: u64) -> Action {
     }
     roll -= c.crash
     if roll < c.fault {
-        return match r.pick(10) {
-            0 => .Arm { fault: .Append },
-            1 => .Arm { fault: .Sync },
-            2 => .Arm { fault: .SyncDropsData },
-            3 => .Arm { fault: .Rename },
-            4 => .Arm { fault: .SyncDir },
+        return match r.pick(14) {
+            0 => .Arm { fault: .Append, skip: r.pick(4) },
+            1 => .Arm { fault: .Sync, skip: r.pick(4) },
+            2 => .Arm { fault: .SyncDropsData, skip: r.pick(4) },
+            3 => .Arm { fault: .Rename, skip: r.pick(4) },
+            4 => .Arm { fault: .SyncDir, skip: r.pick(4) },
+            10 | 11 => .Arm { fault: .SyncDirDropsData, skip: r.pick(4) },
+            12 => .Arm { fault: .Open, skip: r.pick(4) },
+            13 => .Arm { fault: .Remove, skip: r.pick(4) },
             5 => .Rot { seed: r.next() },
             6 | 7 => .CutCompact { after: 1 + r.pick(16), lands: r.pick(2) == 0, seed: r.next() },
             _ => .CutPower { after: 1 + r.pick(20), lands: r.pick(2) == 0, seed: r.next() },

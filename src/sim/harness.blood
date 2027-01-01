@@ -19,7 +19,7 @@ pub struct Tally {
     pub compactions: u64, pub rotted: u64, pub completed: u64, pub refused: u64,
 }
 
-pub struct Outcome { pub violation: Option<Violation>, pub hash: u64, pub tally: Tally, pub trace: Vec<str>, pub disk: Vec<str> }
+pub struct Outcome { pub violation: Option<Violation>, pub hash: u64, pub tally: Tally, pub trace: Vec<str>, pub disk: Vec<str>, pub events: Vec<str> }
 
 /// One request, with everything needed to repeat it on a model.
 priv enum Op {
@@ -73,6 +73,7 @@ priv struct Run {
     /// Compare the queue's internal state with the model, not only its answers.
     priv look_inside: bool,
     priv tracing: bool,
+    priv recording: bool,
     priv trace: Vec<str>,
 }
 
@@ -98,6 +99,31 @@ priv fn config(c: Run) -> durq.Config {
     durq.Config {
         segment_bytes: c.climate.segment_bytes, compact_min_bytes: c.climate.compact_min_bytes,
         batch_ns: 0, canary: c.canary, reserve_bytes: RESERVE, max_live_bytes: std.u64.MAX,
+    }
+}
+
+// ---- Events, for checking a run against the TLA+ specifications ----
+
+/// The operation as JSON fields, without its answer.
+priv fn op_json(op: Op) -> str {
+    match op {
+        .Enqueue { queue, key, run_at, max_attempts, .. } => "\"op\":\"enqueue\",\"q\":\"$queue\",\"key\":\"$key\",\"run_at\":$run_at,\"max\":$max_attempts",
+        .Lease { queue, max, lease_ns } => "\"op\":\"lease\",\"q\":\"$queue\",\"max\":$max,\"for\":$lease_ns",
+        .Ack { t } => "\"op\":\"ack\",\"id\":${t.id},\"attempt\":${t.attempt}",
+        .Nack { t, .. } => "\"op\":\"nack\",\"id\":${t.id},\"attempt\":${t.attempt}",
+        .Extend { t, by_ns } => "\"op\":\"extend\",\"id\":${t.id},\"attempt\":${t.attempt},\"by\":$by_ns",
+        .Revive { id, attempts } => "\"op\":\"revive\",\"id\":$id,\"more\":$attempts",
+        .Drop { id } => "\"op\":\"drop\",\"id\":$id",
+        .Sweep => "\"op\":\"sweep\"",
+    }
+}
+
+priv fn answer_json(a: Answer) -> str {
+    match a {
+        .Id { id } => "\"ok\":true,\"got\":$id",
+        .Leased { tokens } => "\"ok\":true,\"got\":[${std.text.join(["[${t.id},${t.attempt}]" for t in tokens], ",")}]",
+        .Accepted => "\"ok\":true",
+        .Stale | .Full => "\"ok\":false",
     }
 }
 
@@ -175,7 +201,7 @@ priv fn check_leases(mut c: Run, tokens: Vec<durq.core.Token>) {
     }
 }
 
-priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { durq.Clock, durq.Random, durq.TimeCtl } {
+priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { durq.Clock, durq.Random, durq.TimeCtl, durq.DiskCtl } {
     let r = Rng.of(c.seed, 3, c.id)
     let now = durq.core.Now { mono: c.mono, wall: c.wall, random: r.next() }
     durq.TimeCtl.set(now.mono, now.wall, now.random)
@@ -194,6 +220,16 @@ priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { dur
         c.tally.refused += 1
         stir(mut c, 3)
         return
+    }
+    if c.recording {
+        let next: u64 = 0
+        let waits: Vec<str> = []
+        let _ = q.audit { s, n =>
+            next = n
+            for e in c.head.all { if s.jobs.get_view(e.id) is .Some(j) && j.phase is .Ready { waits.push("[${e.id},${j.run_at}]") } }
+            .None
+        }
+        durq.DiskCtl.say("{\"e\":\"op\",${op_json(op)},${answer_json(got)},\"mono\":${now.mono},\"wall\":${now.wall},\"lsn\":$lsn,\"next\":$next,\"waits\":[${std.text.join(waits, ",")}]}")
     }
     if !(op is .Enqueue { .. }) { c.head.expire(now) }
     if got is .Leased(tokens) { check_leases(mut c, tokens) }
@@ -231,11 +267,14 @@ priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { dur
 }
 
 /// Answers every caller whose records are durable.
-priv fn release(mut c: Run, q: durq.Queue) {
+priv fn release(mut c: Run, q: durq.Queue) needs { durq.DiskCtl } {
     let still: Vec<Waiting> = []
     for w in move std.mem.take(mut c.waiting) {
         if !(q.is_durable(w.lsn) ?? false) { still.push(move w); continue }
-        if w.lsn > c.promised { c.promised = w.lsn }
+        if w.lsn > c.promised {
+            c.promised = w.lsn
+            if c.recording { durq.DiskCtl.say("{\"e\":\"told\",\"lsn\":${w.lsn}}") }
+        }
         for t in w.tokens {
             // A worker remembers only so many leases. The oldest are long stale.
             if c.held[w.worker].len() >= 16 { let _ = c.held[w.worker].remove(0) ?? durq.core.Token { id: 0, attempt: 0 } }
@@ -352,7 +391,7 @@ priv fn live(mut c: Run, q: durq.Queue) -> Down
             .CrashTwice { seed, after } => return .CrashTwice { seed, after },
             .Rot { seed } => return .Rot { seed },
             .Restart => return if durq.DiskCtl.is_off() { .Crash { seed: i } } else { .Restart },
-            .Arm { fault } => if c.failed is .None { durq.DiskCtl.arm(fault) },
+            .Arm { fault, skip } => if c.failed is .None { durq.DiskCtl.arm(fault, skip) },
             .CutCompact { after, lands, seed } => {
                 if c.failed is .None { durq.DiskCtl.cut_after(after, lands); c.cut_seed = seed }
                 commit(mut c, q, true)
@@ -415,20 +454,34 @@ priv fn drain(mut c: Run, q: durq.Queue) -> Down
 
 // ---- Between lives ----
 
+priv fn opened(c: Run, q: durq.Queue) needs { durq.DiskCtl } {
+    if c.recording { durq.DiskCtl.say("{\"e\":\"opened\",\"image\":\"${durq.hex(q.image())}\"}") }
+}
+
 /// Opens the queue, or records why it should have opened.
-priv fn reopen(mut c: Run) -> Option<durq.Queue> needs { durq.Disk } {
-    try { .Some(durq.Queue.open(DIR, config(c))?) } catch {
+priv fn reopen(mut c: Run) -> Option<durq.Queue> needs { durq.Disk, durq.DiskCtl } {
+    try {
+        let q = durq.Queue.open(DIR, config(c))?
+        opened(c, q)
+        .Some(move q)
+    } catch {
         durq.IoError { op, path, why } => { violate(mut c, "I1", "cannot reopen: $op $path: $why"); .None },
         durq.log.Corrupt { file, why } => { violate(mut c, "I1", "cannot reopen: $file: $why"); .None },
     }
 }
 
-/// Damages acknowledged data that recovery needs: anywhere in a finished segment, or anywhere before the
-/// last batch of the newest one. The log must refuse to open.
+/// Damages acknowledged data that recovery needs: anywhere in a finished segment, anywhere before the
+/// last batch of the newest one, or anywhere in a snapshot whose older files are gone. The log must refuse to open.
 priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
     let names: Vec<str> = durq.Disk.list(DIR) ?? []
     let (segments, snapshots) = durq.log.survey(names)
     if segments.len() == 0 { return }
+    if seed % 5 == 0 && snapshots.len() == 1 && segments[0] == snapshots[0] {
+        let path = "$DIR/${durq.log.snapshot_name(snapshots[0])}"
+        let size = (durq.Disk.read_all(path) ?? []).len()
+        if size > 0 { expect_refusal(mut c, path, seed / 5 % size) }
+        return
+    }
     let newest = seed % 2 == 0 || segments.len() == 1
     let victim = segments[segments.len() - (if newest { 1 } else { 2 })]
     if snapshots.len() > 0 && victim < snapshots[snapshots.len() - 1] { return }
@@ -436,10 +489,13 @@ priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
     let bytes: Vec<u8> = durq.Disk.read_all(path) ?? []
     let end = if newest { durq.log.last_batch(bytes, durq.log.SEGMENT_HEAD) ?? 0 } else { bytes.len() }
     if end <= durq.log.SEGMENT_HEAD { return }
-    let at = durq.log.SEGMENT_HEAD + seed / 2 % (end - durq.log.SEGMENT_HEAD)
+    expect_refusal(mut c, path, durq.log.SEGMENT_HEAD + seed / 2 % (end - durq.log.SEGMENT_HEAD))
+}
+
+priv fn expect_refusal(mut c: Run, path: str, at: u64) needs { durq.Disk, durq.DiskCtl } {
     durq.DiskCtl.rot(path, at)
     c.tally.rotted += 1
-    note(mut c, "    byte $at of ${durq.log.segment_name(victim)} rots")
+    note(mut c, "    byte $at of $path rots")
     let refused = try { durq.Queue.open(DIR, config(c))?.abandon(); false } catch {
         durq.log.Corrupt { .. } => true,
         durq.IoError { .. } => false,
@@ -462,7 +518,7 @@ priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, 
     }
     if how is .CrashTwice { seed, after } {
         durq.DiskCtl.cut_after(after, seed % 2 == 0)
-        try { durq.Queue.open(DIR, config(c))?.abandon() } catch {
+        try { let q = durq.Queue.open(DIR, config(c))?; opened(c, q); q.abandon() } catch {
             durq.IoError { .. } => note(mut c, "    recovery was cut short"),
             durq.log.Corrupt { file, why } => violate(mut c, "I1", "cannot reopen: $file: $why"),
         }
@@ -519,17 +575,18 @@ priv fn check_recovered(mut c: Run, q: durq.Queue) {
 
 /// Runs the actions `keep` of `seed`. Same arguments, same outcome, bit for bit.
 pub fn run(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, tracing: bool) -> Outcome {
-    run_with(seed, keep, canary, true, tracing)
+    run_with(seed, keep, canary, true, tracing, false)
 }
 
 /// With `look_inside` off, only what callers and the disk can show counts as a violation.
-pub fn run_with(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, look_inside: bool, tracing: bool) -> Outcome {
+pub fn run_with(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, look_inside: bool, tracing: bool, recording: bool) -> Outcome {
     provide { durq.SimDisk(), durq.SimTime() } {
+        if recording { durq.DiskCtl.record() }
         let c = Run {
             seed, climate: Climate.of(seed), canary, keep: keep.clone(), at: 0, id: 0,
             mono: 1000 * SECOND, wall: 1700000000000000000, base: Model.new(), base_lsn: 1, ops: [], head: Model.new(),
             promised: 1, issued: 1, waiting: [], held: [[], [], [], []], acks: Map.new(), failed: .None, cut_seed: 0,
-            violation: .None, hash: seed, look_inside, tracing, trace: [],
+            violation: .None, hash: seed, look_inside, tracing, recording, trace: [],
             tally: Tally.zero(),
         }
         let next = reopen(mut c)
@@ -538,11 +595,12 @@ pub fn run_with(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, look_inside
             q.abandon()
             next = recover(mut c, how)
         }
+        let events: Vec<str> = if recording { durq.DiskCtl.events() } else { [] }
         let disk: Vec<str> = if tracing {
             durq.DiskCtl.restart()
             match (try durq.log.inspect(DIR, true)) { .Ok(r) => r.lines.clone(), .Err(e) => ["$e"] }
         } else { [] }
-        Outcome { violation: c.violation.clone(), hash: c.hash, tally: c.tally, trace: c.trace.clone(), disk: move disk }
+        Outcome { violation: c.violation.clone(), hash: c.hash, tally: c.tally, trace: c.trace.clone(), disk: move disk, events: move events }
     }
 }
 
