@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Checks runs of the real code, in the simulator, against Storage.tla and Leases.tla.
+"""Checks runs of the real code, in the simulator, against Storage.tla, Leases.tla and GroupCommit.tla.
 
 Usage: spec/trace.py DURQ [--seeds START:N] [--steps N] [--canary NAME | --canaries]
 
 `durq sim --events` prints every disk call, crash, answer and recovered state. This decodes the bytes
-with its own reading of the format in DESIGN.md, and asks TLC whether each specification allows them."""
+with its own reading of the format in DESIGN.md, and asks TLC whether each specification allows them.
+`durq sim --threads` does the same for real threads sharing commits, which GroupCommit.tla describes."""
 import argparse, bisect, concurrent.futures, json, os, pathlib, re, struct, subprocess, sys, tempfile
 import check
 
@@ -228,10 +229,44 @@ LEASES = dict(Queues="{1, 2}", Keys="{0}", MaxAttempts=1, MaxRevives=0, LeaseTim
               MaxPend=0, MaxTries=10**6, Floor="<- FarPast", CanExtend="TRUE", Bug='"none"')
 
 
+COMMIT = dict(Callers="{0, 1, 2, 3}", MaxFaults=1, MaxCrashes=0, Relative="FALSE", Bug='"none"')
+
+
+def commit_trace(events):
+    """Calls, returns and the disk calls between them. Each call is one record, and record n is job n."""
+    calls, out = {}, []
+    for at, e in enumerate(events):
+        if e["e"] == "return":
+            calls[max(j for j in range(at) if events[j]["e"] == "call" and events[j]["c"] == e["c"])] = e["id"]
+    for at, e in enumerate(events):
+        if e["e"] == "call":
+            out.append(dict(e="call", c=e["c"], id=calls[at]))
+        elif e["e"] == "return":
+            out.append(dict(e="return", c=e["c"], id=e["id"]))
+        elif e["e"] in ("append", "sync"):
+            got = [r[1] for r in records(bytes.fromhex(e["hex"]))]
+            out.append(dict(e=e["e"], how=e["how"], last=max(got, default=0)))
+    return out
+
+
+def threads_part(durq, seeds, canary):
+    traces = [commit_trace([json.loads(l) for l in subprocess.run([durq, "sim", "--seed", str(s), "--threads", "4", "--canary", canary], capture_output=True,
+                                                                text=True, check=True).stdout.splitlines()]) for s in seeds]
+    with tempfile.TemporaryDirectory() as tmp:
+        bad, broke, out = rejected("TraceCommit", traces, COMMIT, "AckedIsDurable OneLeader SomebodyLeads TypeOK", tmp)
+    wrong = [f"TraceCommit, seeds {seeds.start}-{seeds.stop - 1}: {broke} does not hold"] if broke else [
+        f"TraceCommit, seed {seeds[n - 1]}: event {at} of {len(traces[n - 1])} is not allowed: {traces[n - 1][at - 1]}" for n, at in bad]
+    return sum(map(len, traces)), wrong
+
+
 # Planted bugs that show in what the code does to a healthy disk. The others need damage or a full disk,
 # which traces leave out; Storage.tla and Space.tla cover those.
 CANARIES = ["ack-before-sync", "no-segment-dir-sync", "no-snapshot-dir-sync", "retry-failed-sync", "accept-stale-ack",
             "no-lease-records", "wall-clock-leases", "trust-page-cache", "trust-snapshot-name"]
+
+
+# The ones that real threads can run into.
+THREAD_CANARIES = ["ack-before-sync", "retry-failed-sync"]
 
 
 def part(durq, seeds, steps, canary):
@@ -270,9 +305,16 @@ def main():
     durq = os.path.abspath(a.durq)
     plans = CANARIES if a.canaries else [a.canary]
     parts = [(c, range(s, min(s + 6, start + count))) for c in plans for s in range(start, start + count, 6)]
-    tally = {c: (0, []) for c in plans}
+    for c in THREAD_CANARIES if a.canaries else [a.canary]:
+        parts += [("threads, " + c, range(s, min(s + 10, start + count))) for s in range(start, start + count, 10)]
+    tally = {c: (0, []) for c, _ in parts}
+
+    def work(p):
+        kind, _, canary = p[0].partition(", ")
+        return threads_part(durq, p[1], canary) if kind == "threads" else part(durq, p[1], a.steps, p[0])
+
     with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) * 3 // 4)) as pool:
-        for (c, _), (n, w) in zip(parts, pool.map(lambda p: part(durq, p[1], a.steps, p[0]), parts)):
+        for (c, _), (n, w) in zip(parts, pool.map(work, parts)):
             tally[c] = (tally[c][0] + n, tally[c][1] + w)
     for c, (n, wrong) in tally.items():
         for w in wrong[:1 if a.canaries else 20]:

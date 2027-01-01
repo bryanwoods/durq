@@ -1,0 +1,166 @@
+/// Histories of real threads, checked for linearizability by `verify`.
+namespace durq.sim.threads_tests
+
+@derive(Eq, Hash, Copy)
+priv enum Is { Ready, Leased, Dead }
+@derive(Eq, Hash, Copy)
+priv struct J { priv id: u64, priv key: u64, priv is: Is, priv attempt: u32, priv max: u32 }
+
+/// The queue as one thread would see it. Every job is due at once, so order is by id.
+@derive(Eq, Hash)
+priv struct S { priv jobs: Vec<J>, priv next: u64, priv done: u64 }
+
+/// A call with its answer, or what was found after the power went.
+@derive(Eq, Hash)
+priv enum A { Did { op: durq.sim.CallOp, got: durq.sim.Got }, Found { all: Vec<(u64, u32, bool)> } }
+
+@derive(Copy, Eq)
+priv enum Bug { None, LeaseTwice, ForgetKey }
+@derive(Copy)
+priv struct Oracle { priv bug: Bug }
+
+impl verify.Named<A> for Oracle {
+    fn action_name(_m: Self, a: A) -> str { match a { .Did { op, got } => "$op -> $got", .Found { all } => "found ${all.len()} jobs" } }
+}
+
+priv fn at(s: S, id: u64) -> Option<u64> {
+    for i in 0..s.jobs.len() { if s.jobs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn holds(s: S, id: u64, attempt: u32) -> Option<u64> {
+    let i = at(s, id)?
+    if s.jobs[i].is is .Leased && s.jobs[i].attempt == attempt { .Some(i) } else { .None }
+}
+
+priv fn result(mut s: S, m: Oracle, op: durq.sim.CallOp) -> durq.sim.Got {
+    match op {
+        .Enqueue { key } => {
+            if key != 0 && !(m.bug is .ForgetKey) { for j in s.jobs { if j.key == key { return .Id { id: j.id, is_new: false } } } }
+            let id = s.next
+            s.next += 1
+            s.jobs.push(J { id, key, is: .Ready, attempt: 0, max: 2 })
+            .Id { id, is_new: true }
+        },
+        .Lease => {
+            for i in 0..s.jobs.len() {
+                if s.jobs[i].is is .Ready {
+                    s.jobs[i].attempt += 1
+                    if !(m.bug is .LeaseTwice) { s.jobs[i].is = .Leased }
+                    return .Token { id: s.jobs[i].id, attempt: s.jobs[i].attempt }
+                }
+            }
+            .Nothing
+        },
+        .Ack { id, attempt } => {
+            let .Some(i) = holds(s, id, attempt) else { return .Refused }
+            s.jobs.remove(i) ?? return .Refused
+            s.done += 1
+            .Ok
+        },
+        .Nack { id, attempt } => {
+            let .Some(i) = holds(s, id, attempt) else { return .Refused }
+            s.jobs[i].is = if attempt >= s.jobs[i].max { .Dead } else { .Ready }
+            .Ok
+        },
+        .Drop { id } => {
+            let .Some(i) = at(s, id) else { return .Refused }
+            if s.jobs[i].is is .Leased { return .Refused }
+            s.jobs.remove(i) ?? return .Refused
+            .Ok
+        },
+        .Revive { id } => {
+            let .Some(i) = at(s, id) else { return .Refused }
+            if !(s.jobs[i].is is .Dead) { return .Refused }
+            s.jobs[i].is = .Ready
+            s.jobs[i].max = s.jobs[i].attempt + 1
+            .Ok
+        },
+        .Stats => {
+            let (ready, leased, dead): (u64, u64, u64) = (0, 0, 0)
+            for j in s.jobs { match j.is { .Ready => ready += 1, .Leased => leased += 1, .Dead => dead += 1 } }
+            .Counts { ready, leased, dead, done: s.done }
+        },
+    }
+}
+
+impl verify.Model<S, A> for Oracle {
+    fn init(_m: Self, mut out: Vec<S>) { out.push(S { jobs: [], next: 1, done: 0 }) }
+    fn actions(_m: Self, _s: S, mut _out: Vec<A>) {}
+    fn step(m: Self, s: S, a: A) -> Option<S> {
+        let n = s.clone()
+        match a {
+            .Did { op, got } => {
+                let want = result(mut n, m, op)
+                if got is .Unknown || want == got { .Some(move n) } else { .None }
+            },
+            // The restart ended every lease; a job on its last attempt is dead.
+            .Found { all } => {
+                let have = [(j.id, j.attempt, j.is is .Dead || (j.is is .Leased && j.attempt >= j.max)) for j in n.jobs]
+                if have == all { .Some(move n) } else { .None }
+            },
+        }
+    }
+    fn check(_m: Self, _s: S, mut _broken: Vec<verify.FailureId>) {}
+}
+
+/// The history as `verify` wants it. Calls a failure cut off may have happened or not. When the queue
+/// failed, a refusal may have been judged against work that was then lost, which the README allows, so
+/// refusals and counts say nothing.
+priv fn history(r: durq.sim.Threads) -> Vec<verify.Call<A>> {
+    let out: Vec<verify.Call<A>> = []
+    let last: u64 = 0
+    for c in r.calls {
+        last = std.num.max(last, c.ended)
+        let a = A.Did { op: c.op, got: c.got }
+        if c.got is .Unknown {
+            if !(c.op is .Stats) { out.push(verify.Call.indeterminate<A>(c.thread.to_u16(), c.began, 0, move a)) }
+        } else if !(r.failed && c.got is .Refused | .Counts { .. }) {
+            out.push(verify.Call.completed<A>(c.thread.to_u16(), c.began, c.ended, 0, move a))
+        }
+    }
+    // A client of its own, after everybody else.
+    out.push(verify.Call.completed<A>(1000, last + 1, last + 2, 0, A.Found { all: r.after.clone() }))
+    out
+}
+
+test "calls from many threads are linearizable, and survive power loss" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let compactions: u64 = 0
+        for n in 0..12u64 {
+            let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: seed * 100 + n })?
+            assert !r.failed
+            compactions += r.compactions
+            verify.spec<Oracle, S, A>(Oracle { bug: .None }).linearizable(history(r), .{ name: "threads" })
+        }
+        assert compactions > 0
+    }
+}
+
+/// One fsync fails while callers are queued behind it. All of them must return, and whatever was
+/// answered before must still be there after the power goes.
+test "no thread is left waiting when an fsync fails, and no answer is taken back" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let failures: u64 = 0
+        for n in 0..12u64 {
+            let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: seed * 100 + n, fail_after: .Some(n) })?
+            if r.failed { failures += 1 }
+            verify.spec<Oracle, S, A>(Oracle { bug: .None }).linearizable(history(r), .{ name: "threads-failing" })
+        }
+        assert failures > 4
+    }
+}
+
+/// The checker has to be able to say no. These oracles are wrong, so real histories must not fit them.
+test "histories do not fit a queue that leases twice or forgets keys" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        for bug in [Bug.LeaseTwice, Bug.ForgetKey] {
+            let caught = false
+            for n in 0..20u64 {
+                let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: n })?
+                if verify.spec<Oracle, S, A>(Oracle { bug }).try_linearizable(history(r), .{ name: "wrong" }) is .Violated { .. } { caught = true; break }
+            }
+            assert caught
+        }
+    }
+}
