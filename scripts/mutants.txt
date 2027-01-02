@@ -22,7 +22,6 @@ af14a801  src/core/state.blood  if phase is .Leased { s.expiries.insert(Expiry {
 d78e4888  src/queue.blood  jobs: 0, live_bytes: 0, wal_bytes, free_bytes: 1, records: 0, refused_full: 0, compactions: 0,
 e65f645a  src/queue.blood  jobs: 1, live_bytes: 0, wal_bytes, free_bytes: 0, records: 0, refused_full: 0, compactions: 0,
 00cc41c9  src/log/recovery.blood  let good: u64 = 1
-0fa9e25e  src/log/recovery.blood  ()
 e2ddbb26  src/log/record.blood  out.push_u64_le(1)
 
 # Cannot happen: every lane and segment looked up there exists, and the state machine accepts its own records.
@@ -66,7 +65,3 @@ a982ddfa  src/log/inspect.blood  if is_last && last_batch(bytes, at - 1) is .Non
 
 # Extending writes no record, and its caller got the token only after the lease was durable.
 cd20d544.4  src/queue.blood  ()
-
-# Belongs to a planted bug, `trust-page-cache`.
-4b7e17c0  src/log/recovery.blood  ()
-4d189738.1  src/log/recovery.blood  ()

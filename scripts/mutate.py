@@ -23,7 +23,14 @@ SWAPS = [
 def mutants(path):
     """(id, line number, old line, new line) for each way to change this file."""
     lines, out, tests = path.read_text().split("\n"), [], re.compile(r"^\s*(///?|namespace|@|\}|pub const T_|priv const FORMAT|pub \w+: u64 = \d+,)")
+    inside = None  # the indentation of a planted bug's own block
     for n, line in enumerate(lines):
+        if inside is not None:
+            inside = None if re.match(inside + r"\}", line) else inside
+            continue
+        if re.match(r"\s*if canary is \.\w+.*\{$", line):
+            inside = re.match(r"\s*", line)[0]
+            continue
         code = re.split(r"(?<!:)//", line)[0]
         if tests.match(line) or "canary" in line or not code.strip() or re.match(r"\s*(pub |priv )?(fn|struct|enum|layer|impl)\b.*\{\s*$", code):
             continue
