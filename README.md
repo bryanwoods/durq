@@ -322,7 +322,7 @@ Each HTTP figure comes from a 4-second run with the clients on the same machine.
 - **No replication.** Losing the disk loses the queue.
 - **No authentication or TLS.** durq binds to 127.0.0.1, and any local process can use it. Remote access needs a proxy that provides both.
 - **Unfinished jobs are held in memory:** roughly 1.1 GB for 1.1 million jobs of 256 bytes. Past a configurable limit, or when disk space runs low, new jobs are refused with 507 while existing jobs can still be completed.
-- **Compaction pauses requests** for about 0.1 seconds per million small jobs.
+- **Compaction pauses requests** while it writes and fsyncs a snapshot of every unfinished job. On the laptop above this took 0.2 to 0.4 seconds per million 8-byte jobs, and 0.5 to 0.6 seconds per million 256-byte jobs.
 - **Workers poll.** There is no blocking lease.
 - **Maturity.** durq has not been used in production. It is written in [Blood](https://github.com/anomalyco/blood), whose compiler is pre-alpha, and a compiler defect could invalidate any of the above.
 

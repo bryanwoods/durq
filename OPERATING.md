@@ -39,7 +39,7 @@ Stop the server and copy the directory. Copying it while the server runs can giv
 - Give it a disk of at least five times the live data, plus 100 MB. New jobs are refused before the disk is full, so that the jobs already there can always be finished.
 - `--max-live-bytes` (1 GiB) caps their size. Memory use can be three times that or more when jobs are small.
 - Starting took under a second with 1.1 million jobs.
-- A compaction pauses requests for about a tenth of a second per million small jobs.
+- A compaction pauses requests for 0.2 to 0.6 seconds per million jobs of up to 256 bytes on a laptop SSD, and longer on a slower disk.
 - Dead jobs stay until they are retried or deleted.
 - Queue names are remembered forever, so don't put ids in them.
 
