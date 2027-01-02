@@ -17,6 +17,7 @@ import argparse, base64, collections, concurrent.futures, http.client, json, os,
 import subprocess, sys, tempfile, threading, time
 
 MS = 1_000_000
+PAGE = 64              # the most dead jobs one answer lists, lowest id first
 SLOP = 3 * MS          # the two processes' clocks, and the API's rounding to milliseconds
 FAR = 10**30
 READY, LEASED, DEAD = "ready", "leased", "dead"
@@ -117,7 +118,7 @@ def step(s, op):
         return [[x] for x in sweeps(s, op.a, op.b, False, lambda j: j.q == args) if counts(x, args) == op.answer]
     if kind == "dead":
         return [[x] for x in sweeps(s, op.a, op.b, False, lambda j: j.q == args and j.attempt >= j.max)
-                if tuple((j.id, j.attempt, j.tag) for j in x.jobs if j.q == args and j.phase == DEAD) == op.answer]
+                if tuple((j.id, j.attempt, j.tag) for j in x.jobs if j.q == args and j.phase == DEAD)[:PAGE] == op.answer]
     out = []
     if kind == "lease":
         # A job whose lease has just run out waits at least a second, so it is rarely in question.
