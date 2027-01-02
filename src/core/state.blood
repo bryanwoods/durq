@@ -169,7 +169,7 @@ pub fn State.apply(mut s: State, r: Record) fails { BadRecord } {
         .Lease { id, attempt } => {
             let .Some(j) = s.jobs.get_view(id) else { fail BadRecord { id } }
             let run_at = j.run_at
-            if j.phase is .Dead || attempt != j.attempt + 1 || attempt > j.max_attempts { fail BadRecord { id } }
+            if j.phase is .Dead || attempt == 0 || attempt - 1 != j.attempt || attempt > j.max_attempts { fail BadRecord { id } }
             shift(mut s, id, .Leased, attempt, run_at, 0)
         },
         .Ack { id, attempt } => {

@@ -91,6 +91,14 @@ test "records that cannot follow the state are refused" {
 
 priv fn id_of(r: durq.core.Record) -> str { durq.log.describe(r) }
 
+test "the last attempt number there is cannot be followed by another" {
+    for next in [0u32, 1, std.u32.MAX] {
+        let s = durq.core.State.new()
+        s.adopt(durq.core.Job { id: 1, queue: "q", key: "", payload: [], run_at: 0, attempt: std.u32.MAX, max_attempts: std.u32.MAX, phase: .Leased, deadline: 0 })?
+        assert (try s.apply(.Lease { id: 1, attempt: next })) is .Err(_)
+    }
+}
+
 test "jobs no history could produce are refused" {
     for (j, refused) in [
         (job(1, .Ready, 0, 1), false), (job(1, .Ready, 1, 1), true), (job(1, .Ready, 0, 0), true), (job(1, .Ready, 2, 3), false),

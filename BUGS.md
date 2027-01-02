@@ -122,4 +122,5 @@ The simulator missed these because of what it did not model: it is single-thread
 | Callers could wait up to 633 ms, or 4 s without the batching window, for a 4 ms write, because newcomers kept taking the commit lock first | a load test | the leader wakes exactly the callers it settled |
 | After a disk failure the server kept running, answered 503 to everything and never said why | the full-disk test | it exits with the reason |
 | A snapshot with a correct checksum but an impossible number in it, such as a job id near 2^64, was accepted, and could stop the queue later | fuzzing the snapshot decoder | refuse values no history could produce |
+| A log with correct checksums and an attempt number of 2^32 - 1 in it stopped recovery with a crash. No server can get there | the first long fuzz run | refuse the record |
 | A 1 MiB payload was refused over HTTP | `scripts/api.py` | raise the HTTP library's own body limit |
