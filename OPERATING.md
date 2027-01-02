@@ -25,6 +25,21 @@ The server listens on 127.0.0.1 and has no authentication: **anyone who can run 
 
 **It refuses to start, saying the log is damaged.** Part of the log that had been safely written has changed, so the disk or something else altered it. durq won't guess. Run `durq inspect --dir D` to see where, and restore from a backup.
 
+With no backup, salvage what is there. It does not change the damaged directory:
+
+```sh
+durq salvage --from D --to NEW_DIR
+```
+
+It keeps every job that is intact and prints the rest. It exits with 0 if nothing is missing and 3 if something is:
+
+- `LOST` jobs are gone. Add them again if you can. Those lost from a damaged snapshot may only be counted, or not even that.
+- `IN DOUBT` jobs are there, but a missing record may have finished them. They run again. Delete those you know are done.
+
+A job in doubt skips as many attempt numbers as there are records missing, and gets as many more, so that no worker from before can finish it by mistake. Its next retry may therefore wait the full 10 minutes unless the worker gives a delay. Due times may be older than they were, and counts of finished jobs lower.
+
+If the disk itself is failing, copy the directory off it first with a tool such as `ddrescue`. Salvage gives up on a whole file when part of it cannot be read.
+
 If it says that records are missing from the end of the log, the log was cut short or overwritten there, or files were deleted or copied while the server ran. To go on without those records, delete the file `durable` in the queue's directory. What was lost stays lost, and may include finished jobs coming back.
 
 **Requests get no answer.** They may have taken effect. Send enqueues with a `key` so they are safe to repeat. Acks are safe to repeat: a 409 means the job is finished or was given to someone else.

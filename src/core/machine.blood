@@ -47,6 +47,10 @@ pub enum Canary {
     NoteBeforeSync,
     /// Open a log that ends before its note.
     IgnoreNote,
+    /// Salvage a job without skipping the attempts that missing records may have used.
+    SalvageReissues,
+    /// Salvage without saying which jobs are lost.
+    SalvageSilent,
 }
 
 pub struct Machine { pub state: State, pub canary: Canary }

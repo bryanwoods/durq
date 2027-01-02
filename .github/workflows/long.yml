@@ -26,8 +26,9 @@ jobs:
                 ./durq sim --seeds "$start:2000"
                 start=$((start + 2000))
               done
-          - name: specs
-            run: python3 spec/check.py --full
+          - { name: storage specs, run: python3 spec/check.py --full --only storage }
+          - { name: commit specs, run: "python3 spec/check.py --full --only 'group ?commit'" }
+          - { name: lease specs, run: "python3 spec/check.py --full --only 'leases|space'" }
           - name: traces
             run: python3 spec/trace.py ./durq --seeds "$(date +%s):1500" --steps 800
           - name: histories

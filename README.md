@@ -216,6 +216,8 @@ Exclusivity applies to the queue's own state. A worker that is paused past its d
 
 The exception is what the note does not cover. It is written after every commit but fsynced only when the queue opens or closes and when a segment is finished, which keeps it out of the way of commits. After the process is killed, the note covers every acknowledged operation. After a power loss it may be older, or unreadable. Damage that then reaches the end of the newest segment is undetected if the log still reaches the note, and every batch after the note, back to the start of that segment at most, can be discarded silently. The same holds if the note could not be written (`durq_note_ok` is 0), if someone deleted it, or if an older version of durq wrote the newest batches. [DESIGN.md](DESIGN.md#files) has the details.
 
+**Damage is not repaired.** durq keeps one copy of the log. `durq salvage` writes what is left of a damaged queue to a new directory and lists what is lost; it is never run automatically.
+
 ### What does not hold
 
 **Reads can run ahead of the disk.** `stats`, `dead`, `queues` and error responses such as 409 reflect in-memory state, which may include operations whose fsync is still in progress. A crash can undo what such a response showed. Successful writes do not have this property.
@@ -278,6 +280,7 @@ After each restart the test reconciles every job against what clients were told,
 - **Lease protocol:** exhaustive exploration of 2 workers, 2 jobs and 2 attempts. All 205 reachable states are safe, and the implementation agrees with the model on all 893 transitions.
 - **Corruption:** every byte of a small log is damaged in turn. Each case is refused or harmless. The newest segment is also cut short, or overwritten from some byte to its end, and must be refused exactly when its note covers what was lost.
 - **Arbitrary bytes:** records, snapshots and whole directories are altered at random, usually with their checksums made right again. Recovery must refuse them or produce a queue that works and is the same when opened twice.
+- **Salvage:** in the simulator, every queue that is damaged is also salvaged, and the result is compared with the model job by job: nothing intact may be left out, nothing may go missing or come back without being reported, and no attempt number may be given out twice. Two planted bugs are caught.
 - **HTTP:** random requests go to two servers, plainly to one and chunked, split or pipelined to the other. Answers and state must match, and a refused request must change nothing.
 - **Upgrades:** directories written by three earlier versions open with the same jobs, attempts, keys and counts, also with a note left behind by a newer version.
 - **Mutation testing:** the core, log and queue code is changed in one small way at a time, and some test must notice. Mutants that change nothing observable are listed, with reasons, in `scripts/mutants.txt`.

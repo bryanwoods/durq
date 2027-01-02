@@ -33,6 +33,12 @@ priv enum Args {
         @cli.Command(help: "queue directory") dir: str,
         @cli.Command(help: "list every record") records: bool,
     },
+    /// Write what is left of a damaged queue to a new directory, and list what is lost. Changes nothing
+    /// in the damaged one. Exits with 3 if anything is lost or in doubt.
+    Salvage {
+        @cli.Command(help: "damaged queue directory") from: str,
+        @cli.Command(help: "directory to create") to: str,
+    },
     /// Run the queue on a simulated disk and clock, looking for broken guarantees.
     Sim(SimArgs),
 }
@@ -66,6 +72,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 .Enqueue { dir, queue, max_attempts, key, payload } => add(dir, queue, max_attempts, key, payload)?,
                 .Bench { dir, batch, seconds, bytes } => bench(dir, batch, seconds, bytes)?,
                 .Inspect { dir, records } => inspect(dir, records)?,
+                .Salvage { from, to } => salvage(from, to)?,
                 .Sim(a) => simulate(a)?,
             }
         } catch {
@@ -103,6 +110,18 @@ priv fn inspect(dir: str, records: bool) -> u8 needs { Disk, std.sys.Stdio } fai
     if r.torn_tail is .Some(t) { say("unfinished last write, which opening the queue will trim: $t")? }
     for p in r.problems { say("PROBLEM: $p")? }
     if r.problems.len() > 0 { 1 } else { 0 }
+}
+
+priv fn salvage(from: str, to: str) -> u8 needs { Disk, std.sys.Stdio } fails { IoError, std.sys.IoError } {
+    let r = durq.log.salvage(from, to, .None)?
+    for l in r.lines { say(l)? }
+    say("${r.jobs} jobs written to $to")?
+    if r.records > 0 { say("up to ${r.records} records are missing. Some may have added jobs from number ${r.next} on, which would be lost")? }
+    for (a, b) in r.lost { say(if a == b { "LOST: job $a" } else { "LOST: jobs $a to $b" })? }
+    if r.unnamed > 0 { say("LOST: up to ${r.unnamed} jobs whose numbers are not known")? }
+    if r.uncounted { say("LOST: an unknown number of jobs from a damaged snapshot")? }
+    for id in r.doubtful { say("IN DOUBT: job $id was kept, but a missing record may have finished it")? }
+    if r.lost.len() > 0 || r.unnamed > 0 || r.uncounted || r.doubtful.len() > 0 || r.records > 0 { 3 } else { 0 }
 }
 
 priv fn range_of(text: str) -> (u64, u64) fails { Usage } {

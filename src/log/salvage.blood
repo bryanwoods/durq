@@ -1,0 +1,447 @@
+/// Gets what it can out of a damaged queue into a new directory, and says what it could not. Only ever run
+/// by hand. It changes nothing in the damaged one.
+///
+/// Records that are gone may have finished a job or leased it. So doubt never removes a job: one that may
+/// be finished is kept, and runs again if it was. And doubt never reissues a token: such a job's attempt
+/// number skips as many as there are records missing.
+namespace durq.log
+
+pub struct Salvaged {
+    /// What was found in each file that is not as it should be.
+    pub lines: Vec<str>,
+    pub jobs: u64,
+    /// Ranges of jobs that existed and were not found, nor any record that finished them.
+    pub lost: Vec<(u64, u64)>,
+    /// Jobs lost from a damaged snapshot, at most. Their numbers went with them.
+    pub unnamed: u64,
+    /// Set if it cannot be told how many jobs a damaged snapshot held.
+    pub uncounted: bool,
+    /// Jobs kept although a missing record may have finished them.
+    pub doubtful: Vec<u64>,
+    /// The first job number no record shows. Each missing record may have added one from here on.
+    pub next: u64,
+    /// How many records are missing, at most.
+    pub records: u64,
+}
+
+priv struct Book {
+    priv jobs: Map<u64, durq.core.Job>,
+    priv done: Map<str, u64>,
+    /// The job each key stands for.
+    priv keys: Map<str, u64>,
+    /// Jobs whose latest records may be missing, and how many are at most.
+    priv doubt: Map<u64, u64>,
+    /// Every job seen being added, and every one seen being finished.
+    priv known: Set<u64>,
+    /// Jobs some record speaks of.
+    priv named: Set<u64>,
+    /// Jobs from here on should each have been seen.
+    priv first_id: u64,
+    /// Set when that number is gone with a snapshot's head. The next job added gives it.
+    priv unsure: bool,
+    priv next_id: u64,
+    /// No job had this number or a later one when the last snapshot was written.
+    priv unused: u64,
+    priv missing: u64,
+    priv unnamed: u64,
+    priv uncounted: bool,
+    priv lines: Vec<str>,
+}
+
+/// The shortest record there is, and the frame a snapshot starts with.
+const SHORTEST: u64 = 21
+const SNAPSHOT_HEAD: u64 = 33
+/// A job or record with a number past this is not ours. Counting on from it would leave too few.
+const LIMIT: u64 = 2305843009213693952
+
+priv fn gap(mut k: Book, records: u64) {
+    if records == 0 { return }
+    k.missing = add(k.missing, records)
+    unsettle(mut k, records)
+}
+
+priv fn unsettle(mut k: Book, records: u64) {
+    for id in k.jobs.keys() { k.doubt.insert(id, add(k.doubt.lookup(id) ?? 0, records)) }
+}
+
+priv fn add(a: u64, b: u64) -> u64 { std.num.min(std.num.min(a, LIMIT) + std.num.min(b, LIMIT), LIMIT) }
+
+priv fn add32(a: u32, b: u64) -> u32 { if b > (std.u32.MAX - a).to_u64() { std.u32.MAX } else { a + b.to_u32() } }
+
+priv fn named(queue: str, key: str) -> str { "${queue.len()}:$queue$key" }
+
+/// Takes a job in. Unless that is `sure`, `missing` records may have followed. Another with its key must be finished, or this one could not have been added.
+priv fn take(mut k: Book, move j: durq.core.Job, sure: bool, missing: u64) {
+    let id = j.id
+    if id == 0 || id >= LIMIT { return }
+    if !sure && (k.known.contains(id) || id < k.first_id) { return }
+    if !j.key.is_empty() {
+        let name = named(j.queue, j.key)
+        let other = k.keys.lookup(name) ?? id
+        if sure && other != id { finish(mut k, other) }
+        if sure || other == id { k.keys.insert(move name, id) } else { j.key = "" }
+    }
+    let _ = k.known.insert(id)
+    k.next_id = std.num.max(k.next_id, add(id, 1))
+    if sure { let _ = k.doubt.remove(id) } else { k.doubt.insert(id, missing) }
+    k.jobs.insert(id, move j)
+}
+
+priv fn finish(mut k: Book, id: u64) {
+    if k.jobs.remove(id) is .Some(j) { if !j.key.is_empty() { let _ = k.keys.remove(named(j.queue, j.key)) } }
+    let _ = k.doubt.remove(id)
+    let _ = k.known.insert(id)
+}
+
+/// Applies a record that is where it should be, whatever is missing before it.
+priv fn follow(mut k: Book, r: durq.core.Record) {
+    let (id, attempt, phase): (u64, u32, durq.core.Phase) = match r {
+        .Enqueue { id, .. } | .Ack { id, .. } | .Drop { id, .. } | .Revive { id, .. } if id == 0 || id >= LIMIT => return,
+        .Enqueue { id, queue, payload, run_at, max_attempts, key } => {
+            if k.unsure { k.first_id = id; k.unsure = false }
+            take(mut k, durq.core.Job {
+                id, queue: queue.clone(), key: key.clone(), payload: payload.clone(), run_at, attempt: 0, max_attempts, phase: .Ready, deadline: 0,
+            }, true, 0)
+            return
+        },
+        .Ack { id, .. } => {
+            if k.jobs.get_view(id) is .Some(j) { let q = j.queue.clone(); let n = k.done.lookup(q) ?? 0; k.done.insert(move q, n + 1) }
+            finish(mut k, id)
+            return
+        },
+        .Drop { id, .. } => { finish(mut k, id); return },
+        .Revive { id, attempts, run_at } => {
+            let _ = k.named.insert(id)
+            let _ = k.jobs.modify(id) { mut j => j.max_attempts = add32(j.attempt, attempts.to_u64()); j.run_at = run_at; j.phase = .Ready }
+            return
+        },
+        .Lease { id, attempt } => (id, attempt, .Leased),
+        .Nack { id, attempt, .. } => (id, attempt, .Ready),
+        .Dead { id, attempt } => (id, attempt, .Dead),
+    }
+    if id == 0 || id >= LIMIT { return }
+    let _ = k.named.insert(id)
+    k.next_id = std.num.max(k.next_id, add(id, 1))
+    let _ = k.jobs.modify(id) { mut j =>
+        j.attempt = attempt
+        j.phase = phase
+        // A missing record may have given it more attempts.
+        j.max_attempts = std.num.max(j.max_attempts, if phase is .Ready { add32(attempt, 1) } else { attempt })
+        if r is .Nack { run_at, .. } { j.run_at = run_at }
+    }
+    // This is where it stands now, whatever went before.
+    let _ = k.doubt.remove(id)
+}
+
+/// Where the next batch starts at or after `from`, with its first record.
+priv fn next_batch(b: [u8], from: u64) -> Option<(u64, u64)> {
+    for at in from..b.len() {
+        if b.len() - at < MARK { break }
+        if b[at + FRAME_HEAD] != T_BATCH || std.bytes.load_u32_le(b, at) != 17 { continue }
+        let n: Option<u64> = match (try frame_at(b, at)) {
+            .Ok(f) => match (try batch_first(b, f, at)) { .Ok(l) => .Some(l), .Err(_) => .None },
+            .Err(_) => .None,
+        }
+        if n is .Some(l) { if l < LIMIT { return .Some((at, l)) } }
+    }
+    .None
+}
+
+/// A frame, or the place of a bad one.
+priv struct Piece { priv at: u64, priv good: Option<Frame> }
+
+/// Steps over bad frames by the lengths they give. Only right if that ends exactly at `stop`. A damaged
+/// length can do so too, by leading over good frames to a later one. If the caller cannot tell by the
+/// number of frames (`counted`), a length that leads over any is not followed.
+priv fn step_over(b: [u8], from: u64, stop: u64, counted: bool) -> Option<Vec<Piece>> {
+    let out: Vec<Piece> = []
+    let at = from
+    while at < stop {
+        match (try frame_at(b[0..stop], at)) {
+            .Ok(f) => { out.push(Piece { at, good: .Some(f) }); at = f.end },
+            .Err(_) => {
+                if stop - at < FRAME_HEAD + 1 { return .None }
+                let len = std.bytes.load_u32_le(b, at).to_u64()
+                if len == 0 || len > MAX_FRAME || len > stop - at - FRAME_HEAD { return .None }
+                if !counted && holds_frame(b, at + 1, at + FRAME_HEAD + len) { return .None }
+                // A bad batch marker is no missing record.
+                if len != MARK - FRAME_HEAD { out.push(Piece { at, good: .None }) }
+                at += FRAME_HEAD + len
+            },
+        }
+    }
+    .Some(move out)
+}
+
+/// Whether what starts at `s` could be a frame, before the work of checking it.
+priv fn plausible(b: [u8], s: u64, stop: u64) -> bool {
+    let len = std.bytes.load_u32_le(b, s).to_u64()
+    len > 0 && len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+}
+
+priv fn holds_frame(b: [u8], from: u64, stop: u64) -> bool {
+    for s in from..stop {
+        if stop - s < FRAME_HEAD + 1 { break }
+        if plausible(b, s, stop) && (try frame_at(b[0..stop], s)) is .Ok(_) { return true }
+    }
+    false
+}
+
+/// The good frames that run up to `stop`, from the first place after `from` where such a run starts. A
+/// payload can hold bytes made to look like one, so these are not to be trusted with more than a new job.
+priv fn run_up_to(b: [u8], from: u64, stop: u64) -> Vec<Frame> {
+    // Places from which a run is known to break off, so that none is followed twice.
+    let broken: Set<u64> = Set.new()
+    for s in from..stop {
+        if stop - s < FRAME_HEAD + 1 { break }
+        if !plausible(b, s, stop) { continue }
+        let out: Vec<Frame> = []
+        let at = s
+        while at < stop && broken.insert(at) {
+            let next: Result<Frame, Torn> = try frame_at(b[0..stop], at)
+            let .Ok(f) = next else { break }
+            out.push(f)
+            at = f.end
+        }
+        if at == stop { return out }
+    }
+    []
+}
+
+/// Reads the segment that starts at `first`, and answers the record after its last. `upto` is the first
+/// record after it, if that is known. Records before `base` are in the snapshot already.
+priv fn read_segment(mut k: Book, name: str, b: [u8], first: u64, upto: Option<u64>, base: u64) -> u64 {
+    if !segment_head_ok(b, first) { k.lines.push("$name: bad header") }
+    let (at, lsn) = (SEGMENT_HEAD, first)
+    while at < b.len() {
+        let got: Result<Frame, Torn> = try frame_at(b, at)
+        if got is .Ok(f) {
+            // A batch marker starts where the count already is, or after damage that took it from there.
+            if f.kind != T_BATCH { one(mut k, name, b, f, at, lsn, base); lsn += 1 }
+            at = f.end
+            continue
+        }
+        // Damage, up to the next batch or the end of the file.
+        let (stop, next): (u64, Option<u64>) = match next_batch(b, at + 1) { .Some((s, n)) => (s, .Some(n)), .None => (b.len(), upto) }
+        let skipped: Option<Vec<Piece>> = match step_over(b, at, stop, next is .Some(_)) {
+            .Some(p) => if next is .Some(n) { if add(lsn, p.len()) == n { .Some(move p) } else { .None } } else { .Some(move p) },
+            .None => .None,
+        }
+        if move skipped is .Some(p) {
+            let held = true
+            for x in p { if x.good is .None { held = false } }
+            if held { k.lines.push("$name: the batch marker at byte $at is damaged; no record is missing") }
+            for x in p {
+                if x.good is .Some(f) { if f.kind != T_BATCH { one(mut k, name, b, f, x.at, lsn, base) } else { continue } }
+                else {
+                    k.lines.push("$name: record $lsn at byte ${x.at} is damaged")
+                    if lsn >= base { gap(mut k, 1) }
+                }
+                lsn += 1
+            }
+        } else {
+            let found = run_up_to(b, at + 1, stop)
+            let end = match next { .Some(n) => n, .None => lsn + (stop - at) / SHORTEST + 1 }
+            if end > base { gap(mut k, end - std.num.min(end, std.num.max(lsn, base))) }
+            k.lines.push("$name: damaged from byte $at to $stop, which held ${if next is .Some(_) { "" } else { "at most " }}${end - std.num.min(end, lsn)} records from $lsn")
+            if end > base {
+                for f in found {
+                    if f.kind != T_ENQUEUE && f.kind != T_ENQUEUE_KEYED { continue }
+                    if (try decode(b, f)) is .Ok(r) {
+                        if r is .Enqueue { id, queue, payload, run_at, max_attempts, key } {
+                            take(mut k, durq.core.Job {
+                                id, queue: queue.clone(), key: key.clone(), payload: payload.clone(), run_at, attempt: 0, max_attempts, phase: .Ready, deadline: 0,
+                            }, false, end - std.num.min(end, lsn))
+                        }
+                    }
+                }
+            }
+            lsn = end
+        }
+        at = stop
+    }
+    lsn
+}
+
+priv fn one(mut k: Book, name: str, b: [u8], f: Frame, at: u64, lsn: u64, base: u64) {
+    if lsn < base { return }
+    match (try decode(b, f)) {
+        .Ok(r) => follow(mut k, r),
+        .Err(_) => { k.lines.push("$name: record $lsn at byte $at cannot be read"); gap(mut k, 1) },
+    }
+}
+
+/// Takes the jobs out of a snapshot that does not check out.
+priv fn read_snapshot(mut k: Book, name: str, b: [u8], lsn: u64) {
+    let stop = if b.len() < 4 { 0 } else { b.len() - 4 }
+    let frames: Vec<(Frame, bool)> = []
+    let at: u64 = 0
+    while at < stop {
+        let next: Result<Frame, Torn> = try frame_at(b[0..stop], at)
+        if next is .Ok(f) { frames.push((f, true)); at = f.end; continue }
+        if step_over(b, at, stop, false) is .Some(p) { for x in p { if x.good is .Some(f) { frames.push((f, true)) } } }
+        else { for f in run_up_to(b, at + 1, stop) { frames.push((f, false)) } }
+        break
+    }
+    let (count, next_id): (Option<u64>, u64) = (.None, 0)
+    let here: Vec<u64> = []
+    for (f, sure) in frames {
+        let r = Fields.of(f)
+        if f.kind == T_SNAP_HEAD && sure {
+            let _: Result<(), Torn> = try { let _ = r.u64(b)?; next_id = r.u64(b)?; count = .Some(r.u64(b)?) }
+        }
+        if f.kind == T_SNAP_DONE && sure {
+            let _: Result<(), Torn> = try { let n = r.u64(b)?; let q = r.text(b)?; if n < lsn { k.done.insert(move q, n) } }
+        }
+        if f.kind == T_SNAP_JOB || f.kind == T_SNAP_JOB_KEYED {
+            let got: Result<durq.core.Job, Torn> = try decode_job(b, f)
+            if move got is .Ok(j) { here.push(j.id); take(mut k, move j, sure, 0) }
+        }
+    }
+    if count is .Some(n) && n == here.len() {
+        // Every job is here, so any other is finished.
+        let all: Set<u64> = Set.new()
+        for id in here { let _ = all.insert(id) }
+        for id in k.jobs.keys() { if !all.contains(id) { finish(mut k, id) } }
+        k.lines.push("$name: damaged, but all $n jobs in it are intact. Counts of finished jobs may be too low")
+    } else {
+        let of = match count { .Some(n) => "$n", .None => "an unknown number of" }
+        let used: u64 = 0
+        for (f, _) in frames { used += FRAME_HEAD + 1 + f.end - f.body }
+        k.unnamed = match count { .Some(n) => n - std.num.min(n, here.len()), .None => 0 }
+        // Without the count, every job is there only if everything but the first frame is.
+        k.uncounted = count is .None && used + SNAPSHOT_HEAD != stop
+        k.lines.push("$name: damaged; ${here.len()} of $of jobs in it are intact. Counts of finished jobs may be too low")
+    }
+    k.unsure = count is .None
+    // Adding a job takes a record, so there were fewer jobs than records.
+    if count is .None { k.unused = lsn }
+    k.next_id = std.num.max(k.next_id, std.num.min(next_id, LIMIT))
+    k.first_id = k.next_id
+}
+
+priv fn read(mut k: Book, dir: str, name: str) -> Vec<u8> needs { durq.Disk } {
+    try { durq.Disk.read_all("$dir/$name")? } catch { durq.IoError { why, .. } => { k.lines.push("$name: cannot be read: $why"); [] } }
+}
+
+/// Reads the queue in `from` and writes what is left of it to `to`, which must be empty or not exist.
+pub fn salvage(from: str, to: str, canary: durq.core.Canary) -> Salvaged needs { durq.Disk } fails { durq.IoError } {
+    let names = durq.Disk.list(from)?
+    let (segments, snapshots) = survey([n.clone() for n in names if (lsn_in(n, "wal-", ".seg") ?? lsn_in(n, "snap-", ".snap") ?? 0) < LIMIT])
+    if segments.len() == 0 && snapshots.len() == 0 { fail durq.IoError { op: "salvage", path: from.clone(), why: "there is no queue here" } }
+    // Not created if it is missing, and a directory that cannot be written to is fine.
+    let lock: Option<durq.FileId> = .None
+    for n in names {
+        if n != "LOCK" { continue }
+        try { lock = .Some(durq.Disk.lock("$from/LOCK")?) } catch {
+            durq.IoError { op, path, why } => if why.contains("another process") { fail durq.IoError { op, path, why } },
+        }
+    }
+    defer { if lock is .Some(f) { durq.Disk.close(f) } }
+    durq.Disk.make_dir(to)?
+    if durq.Disk.list(to)?.len() > 0 { fail durq.IoError { op: "salvage", path: to.clone(), why: "directory is not empty" } }
+
+    let k = Book {
+        jobs: Map.new(), done: Map.new(), keys: Map.new(), doubt: Map.new(), known: Set.new(), named: Set.new(), first_id: 1, unsure: false, next_id: 1, unused: 1, missing: 0, unnamed: 0, uncounted: false, lines: [],
+    }
+    let base: u64 = 1
+    let bad: Vec<(u64, Vec<u8>)> = []
+    for i in 0..snapshots.len() {
+        let lsn = snapshots[snapshots.len() - 1 - i]
+        let bytes = read(mut k, from, snapshot_name(lsn))
+        let got: Result<durq.core.State, Torn> = try decode_snapshot(bytes, lsn)
+        if move got is .Ok(s) {
+            base = lsn
+            for id in s.jobs.keys() { if id >= LIMIT { continue }; if s.jobs.get_view(id) is .Some(j) { let _ = k.known.insert(id); k.jobs.insert(id, durq.core.Job {
+                id, queue: j.queue.clone(), key: j.key.clone(), payload: j.payload.clone(), run_at: j.run_at, attempt: j.attempt,
+                max_attempts: j.max_attempts, phase: j.phase, deadline: 0,
+            }); if !j.key.is_empty() { k.keys.insert(named(j.queue, j.key), id) } } }
+            for q in s.lanes.keys() { if s.lanes.get_view(q) is .Some(l) { k.done.insert(q.clone(), l.stats.done) } }
+            k.first_id = std.num.min(s.next_id, LIMIT)
+            k.next_id = k.first_id
+            break
+        }
+        bad.push((lsn, move bytes))
+    }
+    let start: u64 = 0
+    for i in 0..segments.len() { if segments[i] <= base { start = i } }
+    let at = base
+    for i in start..segments.len() {
+        let first = segments[i]
+        if first > at { at = bridge(mut k, bad, at, first) }
+        let name = segment_name(first)
+        let upto: Option<u64> = if i + 1 < segments.len() { .Some(segments[i + 1]) } else { .None }
+        let bytes = read(mut k, from, name)
+        let end = read_segment(mut k, name, bytes, first, upto, at)
+        at = std.num.max(at, end)
+    }
+    for (lsn, _) in bad { if lsn > at { at = bridge(mut k, bad, at, lsn) } }
+    let noted = std.num.min(read_note(from), LIMIT)
+    if noted > at {
+        k.lines.push("records $at to ${noted - 1} are missing from the end of the log")
+        gap(mut k, noted - at)
+        at = noted
+    }
+
+    // Jobs are numbered one after another, so a number nobody saw is a job that is gone.
+    let lost: Vec<(u64, u64)> = []
+    for id in k.named.items() { if id < k.first_id && !k.known.contains(id) { lost.push((id, id)) } }
+    lost.sort()
+    // Those are some of the jobs the snapshot no longer names.
+    k.unnamed -= std.num.min(k.unnamed, lost.len())
+    let seen = [id for id in k.known.items() if id >= k.first_id]
+    seen.sort()
+    let expect = k.first_id
+    for id in seen {
+        if id > expect { lost.push((expect, id - 1)) }
+        expect = id + 1
+    }
+    if k.next_id > expect { lost.push((expect, k.next_id - 1)) }
+
+    let ids = k.jobs.keys()
+    ids.sort()
+    let doubtful = [id for id in ids if k.doubt.contains(id)]
+    let s = durq.core.State.new()
+    for id in ids {
+        let .Some(j) = k.jobs.remove(id) else { continue }
+        if k.doubt.lookup(id) is .Some(skip) {
+            if !(canary is .SalvageReissues) {
+                j.attempt = add32(j.attempt, skip)
+                j.max_attempts = add32(j.max_attempts, skip)
+            }
+        }
+        if !(j.phase is .Ready) { j.attempt = std.num.max(j.attempt, 1) }
+        if j.phase is .Ready && j.attempt >= j.max_attempts { j.phase = .Dead; j.attempt = std.num.max(j.attempt, 1) }
+        j.max_attempts = std.num.max(j.max_attempts, j.attempt)
+        s.adopt(move j) catch { durq.core.BadRecord { id } => lost.push((id, id)) }
+    }
+    // So that what is written can itself be salvaged.
+    at = std.num.min(at, LIMIT - 1)
+    for q in k.done.keys() { if k.done.lookup(q) is .Some(n) { s.set_done(q, n) } }
+    s.next_id = std.num.max(k.next_id, add(std.num.max(k.next_id, k.unused), k.missing))
+    let jobs = s.jobs.len()
+
+    // The snapshot goes in last. Until it has its name, the segment alone is refused.
+    durq.Disk.close(create_segment(to, at, .None)?)
+    durq.Disk.close(rewrite(to, "$to/${snapshot_name(at)}", encode_snapshot(s, at))?)
+    Salvaged { lines: std.mem.take(mut k.lines), jobs, lost: if canary is .SalvageSilent { [] } else { move lost }, unnamed: k.unnamed, uncounted: k.uncounted, doubtful, next: k.next_id, records: k.missing }
+}
+
+/// Gets from record `at` to record `to` with nothing in between but, perhaps, a damaged snapshot.
+priv fn bridge(mut k: Book, bad: Vec<(u64, Vec<u8>)>, at: u64, to: u64) -> u64 {
+    let from = at
+    // Newest first.
+    for (lsn, bytes) in bad {
+        if lsn <= at || lsn > to { continue }
+        // The snapshot stands in for the records before it, except to jobs it does not show.
+        unsettle(mut k, lsn - at)
+        read_snapshot(mut k, snapshot_name(lsn), bytes, lsn)
+        from = lsn
+        break
+    }
+    if from < to {
+        k.lines.push("records $from to ${to - 1} are missing")
+        gap(mut k, to - from)
+    }
+    to
+}

@@ -1,0 +1,625 @@
+namespace durq.log.salvage_tests
+
+priv fn small() -> durq.Config { durq.Config { segment_bytes: 300, compact_min_bytes: 1000000, batch_ns: 0 } }
+
+/// A snapshot with two jobs, then a batch of three jobs, a batch that leases and acks, and one more job.
+priv fn fill(payload: [u8]) needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random } fails { durq.IoError, durq.log.Corrupt, durq.core.Reject, durq.QueueFailed } {
+    {
+        let q = durq.Queue.open("/q", small())?
+        defer q.abandon()
+        for i in 0..2u64 { let _ = q.enqueue("old", [i.to_u8()], durq.EnqueueOpts { dedupe_key: .Some("k$i") })? }
+        q.compact()?
+        for i in 0..3u64 { let _ = q.submit_enqueue("new", if i == 1 { payload.to_vec() } else { [i.to_u8()].to_vec() }, durq.EnqueueOpts { run_at: .Some(i.to_i64()) })? }
+        q.commit()?
+        let held = q.lease("new", 1, 1000000000)?
+        q.ack(held[0].token)?
+        let _ = q.enqueue("new", [9u8], durq.EnqueueOpts { run_at: .Some(9) })?
+    }
+    durq.DiskCtl.restart()
+}
+
+/// Salvages into a directory of its own, and answers the report with the jobs found there.
+priv fn rescue() -> (durq.log.Salvaged, Vec<(u64, u32)>) needs { durq.Disk, durq.DiskCtl } fails { durq.IoError, durq.log.Corrupt } {
+    let r = durq.log.salvage("/q", "/new", .None)?
+    durq.DiskCtl.restart()
+    let q = durq.Queue.open("/new", small())?
+    defer q.abandon()
+    let jobs: Vec<(u64, u32)> = []
+    let _ = q.audit { s, _ =>
+        let ids = s.jobs.keys()
+        ids.sort()
+        for id in ids { if s.jobs.get_view(id) is .Some(j) { jobs.push((id, j.attempt)) } }
+        .None
+    }
+    (move r, jobs)
+}
+
+priv fn only(suffix: str) -> str needs { durq.Disk } fails { durq.IoError } {
+    let found = ""
+    for n in durq.Disk.list("/q")? { if n.ends_with(suffix) { found = "/q/$n" } }
+    found
+}
+
+priv fn put(path: str, b: [u8]) needs { durq.Disk } fails { durq.IoError } {
+    durq.Disk.remove(path)?
+    let f = durq.Disk.open_append(path)?
+    durq.Disk.append(f, b)?
+    durq.Disk.sync(f)?
+    durq.Disk.close(f)
+}
+
+test "a sound queue is copied as it is" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill([1u8])?
+        let (r, jobs) = rescue()?
+        assert jobs == [(1u64, 0u32), (2, 0), (4, 0), (5, 0), (6, 0)]
+        assert r.lines == [] && r.lost == [] && r.doubtful == [] && r.records == 0 && r.unnamed == 0 && r.jobs == 5 && r.next == 7
+        // It keeps its keys, its counts and where its numbers go on.
+        let q = durq.Queue.open("/new", small())?
+        defer q.abandon()
+        assert !q.enqueue("old", [], durq.EnqueueOpts { dedupe_key: .Some("k1") })?.is_new
+        assert q.stats("new")?.done == 1
+        assert q.enqueue("new", [], durq.EnqueueOpts {})?.id == 7
+    }
+}
+
+/// Each byte of the queue's files in turn. One damaged byte costs one job at most, and never silently.
+test "one damaged byte costs one job at most" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill([1u8])?
+        for name in durq.Disk.list("/q")? {
+            if name == durq.log.NOTE { continue }
+            for at in 0..durq.Disk.read_all("/q/$name")?.len() {
+                let before = durq.DiskCtl.save()
+                durq.DiskCtl.rot("/q/$name", at)
+                let (r, jobs) = rescue()?
+                let there: Set<u64> = Set.new()
+                for (id, _) in jobs { let _ = there.insert(id) }
+                let gone = [id for id in [1u64, 2, 4, 5, 6] if !there.contains(id)]
+                assert gone.len() <= 1
+                for id in gone {
+                    let told = r.unnamed > 0 || id >= r.next && id - r.next < r.records
+                    for (a, b) in r.lost { if id >= a && id <= b { told = true } }
+                    assert told
+                }
+                assert !there.contains(3) || r.doubtful.contains(3)
+                assert r.lines.len() > 0
+                durq.DiskCtl.restore(move before)
+                durq.DiskCtl.restart()
+            }
+        }
+    }
+}
+
+/// A payload can hold what looks like the rest of the log. Damage around it must not let it finish or
+/// replace other jobs. At worst it adds a job, which its sender could have done anyway.
+test "records inside a payload never touch other jobs" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let fake: Vec<u8> = []
+        durq.log.encode(mut fake, .Ack { id: 1, attempt: 1 })
+        durq.log.encode(mut fake, .Drop { id: 2, attempt: 0 })
+        durq.log.encode(mut fake, .Enqueue { id: 1, queue: "old", payload: [66u8], run_at: 0, max_attempts: 1, key: "" })
+        durq.log.encode(mut fake, .Enqueue { id: 4, queue: "new", payload: [67u8], run_at: 0, max_attempts: 1, key: "" })
+        fill(fake)?
+        let seg = only(".seg")?
+        let size = durq.Disk.read_all(seg)?.len()
+        for at in durq.log.SEGMENT_HEAD..size {
+            let before = durq.DiskCtl.save()
+            durq.DiskCtl.rot(seg, at)
+            let _ = durq.log.salvage("/q", "/new", .None)?
+            durq.DiskCtl.restart()
+            let q = durq.Queue.open("/new", small())?
+            defer q.abandon()
+            let wrong = q.audit { s, _ =>
+                for (id, want) in [(1u64, 0u8), (2, 1)] {
+                    let ok = match s.jobs.get_view(id) { .Some(j) => j.payload == [want], .None => false }
+                    if !ok { return .Some("byte $at: job $id") }
+                }
+                .None
+            }
+            assert wrong == .None
+            durq.DiskCtl.restore(move before)
+            durq.DiskCtl.restart()
+        }
+    }
+}
+
+test "a token from before the damage is never given out again" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        {
+            let q = durq.Queue.open("/q", small())?
+            defer q.abandon()
+            let _ = q.enqueue("a", [], durq.EnqueueOpts { run_at: .Some(0), max_attempts: 3 })?
+            assert q.lease("a", 1, 1000000000)?[0].token.attempt == 1
+        }
+        durq.DiskCtl.restart()
+        // The lease is the last record. Cut it off: only the note tells of it.
+        let seg = only(".seg")?
+        let b = durq.Disk.read_all(seg)?
+        put(seg, b[0..b.len() - 21 - durq.log.MARK])?
+        let (r, jobs) = rescue()?
+        assert jobs == [(1u64, 1u32)] && r.doubtful == [1] && r.records == 1
+        let q = durq.Queue.open("/new", small())?
+        defer q.abandon()
+        let again = q.lease("a", 9, 1000000000)?
+        assert again.len() == 1 && again[0].token.attempt == 2
+        assert q.stats("a")?.leased == 1
+        q.nack(again[0].token, .Some(0))?
+        // The attempts it had left are still there.
+        assert q.lease("a", 9, 1000000000)?[0].token.attempt == 3
+    }
+}
+
+test "a key added again means that its first job was finished" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        {
+            let q = durq.Queue.open("/q", small())?
+            defer q.abandon()
+            let opts = durq.EnqueueOpts { run_at: .Some(0), dedupe_key: .Some("k") }
+            let _ = q.enqueue("a", [1u8], opts)?
+            let held = q.lease("a", 1, 1000000000)?
+            q.ack(held[0].token)?
+            assert q.enqueue("a", [2u8], opts)?.id == 2
+        }
+        durq.DiskCtl.restart()
+        // Damage the ack.
+        let seg = only(".seg")?
+        let b = durq.Disk.read_all(seg)?
+        let last = durq.log.last_batch(b, 0) ?? 0
+        durq.DiskCtl.rot(seg, last - 2)
+        let (r, jobs) = rescue()?
+        assert jobs == [(2u64, 0u32)] && r.doubtful == [] && r.lost == [] && r.records == 1
+    }
+}
+
+test "salvage refuses what it should" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        assert (try durq.log.salvage("/q", "/new", .None)) is .Err(_)
+        fill([1u8])?
+        // Into itself, or over another queue.
+        assert (try durq.log.salvage("/q", "/q", .None)) is .Err(_)
+        let _ = durq.log.salvage("/q", "/new", .None)?
+        assert (try durq.log.salvage("/q", "/new", .None)) is .Err(_)
+        // One file is enough, whatever it is.
+        durq.Disk.make_dir("/one")?
+        put_new("/one/notes", [1u8])?
+        assert (try durq.log.salvage("/q", "/one", .None)) is .Err(_)
+    }
+}
+
+test "files that are missing or cannot be read cost only what was in them" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill([1u8])?
+        {
+            let before = durq.DiskCtl.save()
+            durq.Disk.remove(only(".snap")?)?
+            let (r, jobs) = rescue()?
+            assert jobs == [(4u64, 0u32), (5, 0), (6, 0)]
+            assert r.lost == [(1u64, 2u64)] && r.records == 2
+            durq.DiskCtl.restore(move before)
+            durq.DiskCtl.restart()
+        }
+        durq.Disk.remove(only(".seg")?)?
+        let (r, jobs) = rescue()?
+        assert [id for (id, _) in jobs] == [1u64, 2]
+        assert r.doubtful == [1, 2] && r.records == 6 && r.next == 3
+    }
+}
+
+priv fn job(id: u64, queue: str, key: str, attempt: u32, max_attempts: u32, phase: durq.core.Phase) -> durq.core.Job {
+    durq.core.Job { id, queue: queue.clone(), key: key.clone(), payload: [id.to_u8()], run_at: 100, attempt, max_attempts, phase, deadline: 0 }
+}
+
+priv fn add(id: u64, key: str) -> durq.core.Record {
+    durq.core.Record.Enqueue { id, queue: "a", payload: [id.to_u8()], run_at: 200, max_attempts: 2, key: key.clone() }
+}
+
+/// Jobs of every kind in a snapshot and seven batches after it.
+priv fn build() needs { durq.Disk, durq.DiskCtl } fails { durq.IoError, durq.log.Torn, durq.core.BadRecord } {
+    durq.Disk.make_dir("/q")?
+    let s = durq.core.State.new()
+    s.adopt(job(2, "a", "", 1, 3, .Ready))?
+    s.adopt(job(4, "b", "", 2, 2, .Dead))?
+    s.adopt(job(5, "a", "k", 2, 5, .Leased))?
+    s.adopt(job(7, "b", "", 0, 1, .Ready))?
+    s.next_id = 8
+    s.set_done("a", 2)
+    s.set_done("b", 1)
+    put_new("/q/${durq.log.snapshot_name(20)}", durq.log.encode_snapshot(s, 20))?
+    let batches: Vec<Vec<durq.core.Record>> = [
+        [add(8, ""), add(9, "m"), add(10, "")],
+        [.Lease { id: 8, attempt: 1 }, .Lease { id: 9, attempt: 1 }],
+        [.Ack { id: 8, attempt: 1 }, .Nack { id: 9, attempt: 1, run_at: 300 }],
+        [.Ack { id: 5, attempt: 2 }, add(11, "k")],
+        [.Lease { id: 9, attempt: 2 }],
+        [.Dead { id: 9, attempt: 2 }, .Revive { id: 4, attempts: 3, run_at: 400 }],
+        [.Revive { id: 9, attempts: 1, run_at: 500 }, .Lease { id: 9, attempt: 3 }, .Drop { id: 2, attempt: 1 }],
+    ]
+    put_new("/q/${durq.log.segment_name(20)}", log(20, batches))?
+    let n = durq.log.Note.start("/q", 35, 4096)
+    n.stop()
+}
+
+/// The bytes of a segment that starts at record `first`.
+priv fn log(first: u64, batches: Vec<Vec<durq.core.Record>>) -> Vec<u8> {
+    let out = durq.log.segment_head(first)
+    let lsn = first
+    for b in batches {
+        let at = out.len()
+        durq.log.mark(mut out, at, lsn)
+        for r in b { durq.log.encode(mut out, r); lsn += 1 }
+    }
+    out
+}
+
+/// Flips the last byte of a segment's frame number `n`, or the first of its length.
+priv fn hurt(mut b: Vec<u8>, n: u64, length: bool) fails { durq.log.Torn } {
+    let at = durq.log.SEGMENT_HEAD
+    for _ in 0..n { at = durq.log.frame_at(b, at)?.end }
+    let i = if length { at } else { durq.log.frame_at(b, at)?.end - 1 }
+    b[i] = b[i] ^ 255
+}
+
+/// What salvage makes of these files alone.
+priv fn given(files: Vec<(str, Vec<u8>)>) -> str needs { durq.Disk, durq.DiskCtl } fails { durq.IoError, durq.log.Corrupt, durq.log.Torn } {
+    let before = durq.DiskCtl.save()
+    durq.Disk.make_dir("/q")?
+    for (name, b) in files { put_new("/q/$name", b)? }
+    let out = told()?
+    durq.DiskCtl.restore(move before)
+    durq.DiskCtl.restart()
+    out
+}
+
+priv fn put_new(path: str, b: [u8]) needs { durq.Disk } fails { durq.IoError } {
+    let f = durq.Disk.open_append(path)?
+    durq.Disk.append(f, b)?
+    durq.Disk.sync(f)?
+    durq.Disk.sync_dir("/q")?
+    durq.Disk.close(f)
+}
+
+/// Everything salvage says and does, on one line.
+priv fn told() -> str needs { durq.Disk, durq.DiskCtl } fails { durq.IoError, durq.log.Corrupt, durq.log.Torn } {
+    let r = durq.log.salvage("/q", "/new", .None)?
+    let (_, snapshots) = durq.log.survey(durq.Disk.list("/new")?)
+    let lsn = snapshots[0]
+    let s = durq.log.decode_snapshot(durq.Disk.read_all("/new/${durq.log.snapshot_name(lsn)}")?, lsn)?
+    let ids = s.jobs.keys()
+    ids.sort()
+    let out = ""
+    for id in ids {
+        if s.jobs.get_view(id) is .Some(j) {
+            let doubt = if r.doubtful.contains(id) { "?" } else { "" }
+            let phase = match j.phase { .Ready => "r", .Leased => "l", .Dead => "d" }
+            out.push("$id$doubt$phase${j.attempt}/${j.max_attempts}@${j.run_at}${j.key} ")
+        }
+    }
+    for q in ["a", "b"] { out.push("$q=${match s.lanes.get_view(q) { .Some(l) => l.stats.done, .None => 0 }} ") }
+    out.push("lost ${r.lost} unnamed ${r.unnamed}${if r.uncounted { "+" } else { "" }} missing ${r.records} next ${r.next} new ${s.next_id} at $lsn")
+    for l in r.lines { out.push(" | ${l[(l.find(": ") ?? 0) + (if l.contains(": ") { 2u64 } else { 0 })..l.len()]}") }
+    out
+}
+
+/// Read by hand once, row by row. Each says what is left: a job's number, `?` if it is in doubt, ready, leased
+/// or dead, its attempt and limit, due time and key. Then the finished jobs in each queue, and the report.
+test "each kind of damage gives exactly this" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        build()?
+        let got = table()?
+        for i in 0..std.num.max(got.len(), TABLE.len()) { assert got[i] == TABLE[i] }
+    }
+}
+
+const TABLE: [str; 72] = [
+    "sound: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35",
+    "snap 0 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 20 at 35 | damaged; 4 of an unknown number of jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 0 length: 4?r2/5@400 7?r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=2 b=0 lost [] unnamed 0 missing 0 next 12 new 20 at 35 | damaged; 4 of an unknown number of jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 33 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=2 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | damaged, but all 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 33 length: 4?r2/5@400 7?r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=2 b=0 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | damaged, but all 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 55 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=0 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | damaged, but all 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 55 length: 4?r2/5@400 7?r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=0 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | damaged, but all 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 77 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 1 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 77 length: 4?r2/5@400 7?r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 1 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 121 body: 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [(4, 4)] unnamed 0 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 121 length: 7?r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [(4, 4)] unnamed 0 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 165 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=3 b=1 lost [] unnamed 1 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 165 length: 4r2/5@400 7?r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=3 b=1 lost [] unnamed 1 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 214 body: 4r2/5@400 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 1 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 214 length: 4r2/5@400 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 1 missing 0 next 12 new 12 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 258 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | damaged, but all 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap 258 length: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | damaged, but all 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "snap cut to 0: 9l3/3@500m 10r0/2@200 11r0/2@200k a=1 b=0 lost [(4, 4)] unnamed 0+ missing 0 next 12 new 20 at 35 | damaged; 0 of an unknown number of jobs in it are intact. Counts of finished jobs may be too low",
+    "snap cut to 3: 9l3/3@500m 10r0/2@200 11r0/2@200k a=1 b=0 lost [(4, 4)] unnamed 0+ missing 0 next 12 new 20 at 35 | damaged; 0 of an unknown number of jobs in it are intact. Counts of finished jobs may be too low",
+    "snap cut to 20: 9l3/3@500m 10r0/2@200 11r0/2@200k a=1 b=0 lost [(4, 4)] unnamed 0+ missing 0 next 12 new 20 at 35 | damaged; 0 of an unknown number of jobs in it are intact. Counts of finished jobs may be too low",
+    "snap cut to 212: 4r2/5@400 9l3/3@500m 10r0/2@200 11r0/2@200k a=3 b=1 lost [] unnamed 2 missing 0 next 12 new 12 at 35 | damaged; 2 of 4 jobs in it are intact. Counts of finished jobs may be too low",
+    "wal- 16 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | the batch marker at byte 16 is damaged; no record is missing",
+    "wal- 16 length: 4?r5/8@400 7?r3/4@100 9l3/3@500m 10?r3/5@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 3 next 12 new 15 at 35 | damaged from byte 16 to 163, which held 3 records from 20",
+    "wal- 41 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=3 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 20 at byte 41 is damaged",
+    "wal- 41 length: 4?r5/8@400 7?r3/4@100 9l3/3@500m 10?r3/5@200 11r0/2@200k a=3 b=1 lost [] unnamed 0 missing 3 next 12 new 15 at 35 | damaged from byte 41 to 163, which held 3 records from 20",
+    "wal- 80 body: 4?r3/6@400 7?r1/2@100 10r0/2@200 11r0/2@200k a=4 b=1 lost [(9, 9)] unnamed 0 missing 1 next 12 new 13 at 35 | record 21 at byte 80 is damaged",
+    "wal- 80 length: 4?r4/7@400 7?r2/3@100 10?r2/4@200 11r0/2@200k a=4 b=1 lost [(9, 9)] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 80 to 163, which held 2 records from 21",
+    "wal- 124 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 11r0/2@200k a=4 b=1 lost [(10, 10)] unnamed 0 missing 1 next 12 new 13 at 35 | record 22 at byte 124 is damaged",
+    "wal- 124 length: 4?r3/6@400 7?r1/2@100 9l3/3@500m 11r0/2@200k a=4 b=1 lost [(10, 10)] unnamed 0 missing 1 next 12 new 13 at 35 | damaged from byte 124 to 163, which held 1 records from 22",
+    "wal- 163 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | the batch marker at byte 163 is damaged; no record is missing",
+    "wal- 163 length: 4?r4/7@400 7?r2/3@100 9l3/3@500m 10?r2/4@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 163 to 230, which held 2 records from 23",
+    "wal- 188 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 23 at byte 188 is damaged",
+    "wal- 188 length: 4?r4/7@400 7?r2/3@100 9l3/3@500m 10?r2/4@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 188 to 230, which held 2 records from 23",
+    "wal- 209 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 24 at byte 209 is damaged",
+    "wal- 209 length: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | damaged from byte 209 to 230, which held 1 records from 24",
+    "wal- 230 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | the batch marker at byte 230 is damaged; no record is missing",
+    "wal- 230 length: 4?r4/7@400 7?r2/3@100 8?l3/4@200 9l3/3@500m 10?r2/4@200 11r0/2@200k a=3 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 230 to 305, which held 2 records from 25",
+    "wal- 255 body: 4?r3/6@400 7?r1/2@100 8?l2/3@200 9l3/3@500m 10?r1/3@200 11r0/2@200k a=3 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 25 at byte 255 is damaged",
+    "wal- 255 length: 4?r4/7@400 7?r2/3@100 8?l3/4@200 9l3/3@500m 10?r2/4@200 11r0/2@200k a=3 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 255 to 305, which held 2 records from 25",
+    "wal- 276 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 26 at byte 276 is damaged",
+    "wal- 276 length: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | damaged from byte 276 to 305, which held 1 records from 26",
+    "wal- 305 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | the batch marker at byte 305 is damaged; no record is missing",
+    "wal- 305 length: 4?r4/7@400 5?l4/7@100k 7?r2/3@100 9l3/3@500m 10?r2/4@200 11?r2/4@200 a=3 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 305 to 395, which held 2 records from 27",
+    "wal- 330 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11r0/2@200k a=3 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 27 at byte 330 is damaged",
+    "wal- 330 length: 4?r4/7@400 5?l4/7@100k 7?r2/3@100 9l3/3@500m 10?r2/4@200 11?r2/4@200 a=3 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 330 to 395, which held 2 records from 27",
+    "wal- 351 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 a=4 b=1 lost [] unnamed 0 missing 1 next 11 new 12 at 35 | record 28 at byte 351 is damaged",
+    "wal- 351 length: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 a=4 b=1 lost [] unnamed 0 missing 1 next 11 new 12 at 35 | damaged from byte 351 to 395, which held 1 records from 28",
+    "wal- 395 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | the batch marker at byte 395 is damaged; no record is missing",
+    "wal- 395 length: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | damaged from byte 395 to 441, which held 1 records from 29",
+    "wal- 420 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 29 at byte 420 is damaged",
+    "wal- 420 length: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | damaged from byte 420 to 441, which held 1 records from 29",
+    "wal- 441 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | the batch marker at byte 441 is damaged; no record is missing",
+    "wal- 441 length: 4?d4/4@100 7?r2/3@100 9l3/3@500m 10?r2/4@200 11?r2/4@200k a=4 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 441 to 516, which held 2 records from 30",
+    "wal- 466 body: 4?r3/6@400 7?r1/2@100 9l3/3@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 30 at byte 466 is damaged",
+    "wal- 466 length: 4?d4/4@100 7?r2/3@100 9l3/3@500m 10?r2/4@200 11?r2/4@200k a=4 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 35 | damaged from byte 466 to 516, which held 2 records from 30",
+    "wal- 487 body: 4?d3/3@100 7?r1/2@100 9l3/3@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 31 at byte 487 is damaged",
+    "wal- 487 length: 4?d3/3@100 7?r1/2@100 9l3/3@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | damaged from byte 487 to 516, which held 1 records from 31",
+    "wal- 516 body: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | the batch marker at byte 516 is damaged; no record is missing",
+    "wal- 516 length: 2?r6/8@100 4?r7/10@400 7?r5/6@100 9?d7/7@300m 10?r5/7@200 11?r5/7@200k a=4 b=1 lost [] unnamed 0 missing 5 next 12 new 17 at 37 | damaged from byte 516 to 612, which held at most 5 records from 32",
+    "wal- 541 body: 4?r3/6@400 7?r1/2@100 9l3/3@300m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 32 at byte 541 is damaged",
+    "wal- 541 length: 2?r5/7@100 4?r6/9@400 7?r4/5@100 9?d6/6@300m 10?r4/6@200 11?r4/6@200k a=4 b=1 lost [] unnamed 0 missing 4 next 12 new 16 at 36 | damaged from byte 541 to 612, which held at most 4 records from 32",
+    "wal- 570 body: 4?r3/6@400 7?r1/2@100 9?r3/4@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 33 at byte 570 is damaged",
+    "wal- 570 length: 2?r4/6@100 4?r5/8@400 7?r3/4@100 9?r5/6@500m 10?r3/5@200 11?r3/5@200k a=4 b=1 lost [] unnamed 0 missing 3 next 12 new 15 at 36 | damaged from byte 570 to 612, which held at most 3 records from 33",
+    "wal- 591 body: 2?r2/4@100 4?r3/6@400 7?r1/2@100 9?l4/4@500m 10?r1/3@200 11?r1/3@200k a=4 b=1 lost [] unnamed 0 missing 1 next 12 new 13 at 35 | record 34 at byte 591 is damaged",
+    "wal- 591 length: 2?r3/5@100 4?r4/7@400 7?r2/3@100 9?l5/5@500m 10?r2/4@200 11?r2/4@200k a=4 b=1 lost [] unnamed 0 missing 2 next 12 new 14 at 36 | damaged from byte 591 to 612, which held at most 2 records from 34",
+    "wal- cut to 0: 2?r16/18@100 4?d17/17@100 5?l17/20@100k 7?r15/16@100 a=2 b=1 lost [] unnamed 0 missing 15 next 8 new 23 at 35 | bad header | records 20 to 34 are missing from the end of the log",
+    "wal- cut to 3: 2?r16/18@100 4?d17/17@100 5?l17/20@100k 7?r15/16@100 a=2 b=1 lost [] unnamed 0 missing 15 next 8 new 23 at 35 | bad header | records 20 to 34 are missing from the end of the log",
+    "wal- cut to 20: 2?r16/18@100 4?d17/17@100 5?l17/20@100k 7?r15/16@100 a=2 b=1 lost [] unnamed 0 missing 15 next 8 new 23 at 35 | damaged from byte 16 to 20, which held at most 1 records from 20 | records 21 to 34 are missing from the end of the log",
+    "wal- cut to 562: 2?r4/6@100 4?r5/8@400 7?r3/4@100 9?d5/5@300m 10?r3/5@200 11?r3/5@200k a=4 b=1 lost [] unnamed 0 missing 3 next 12 new 15 at 35 | damaged from byte 541 to 562, which held at most 2 records from 32 | records 34 to 34 are missing from the end of the log",
+    "wal header: 4r2/5@400 7r0/1@100 9l3/3@500m 10r0/2@200 11r0/2@200k a=4 b=1 lost [] unnamed 0 missing 0 next 12 new 12 at 35 | bad header",
+    "older snapshot, no log: 2?r16/18@100 4?d17/17@100 5?l24/28@100k 6?r23/28@100 7?r15/16@100 a=2 b=1 lost [] unnamed 1 missing 15 next 8 new 23 at 35 | damaged; 3 of 4 jobs in it are intact. Counts of finished jobs may be too low | records 20 to 34 are missing from the end of the log",
+    "gone: 5?l24/28@100k 6?r23/28@100 a=0 b=0 lost [] unnamed 0 missing 23 next 7 new 30 at 35 | records 12 to 34 are missing from the end of the log",
+]
+
+/// Salvages the queue with one of its files changed by `f`, then puts everything back.
+priv fn with_file(name: str, b: [u8]) -> str needs { durq.Disk, durq.DiskCtl } fails { durq.IoError, durq.log.Corrupt, durq.log.Torn } {
+    let before = durq.DiskCtl.save()
+    put("/q/$name", b)?
+    let out = told()?
+    durq.DiskCtl.restore(move before)
+    durq.DiskCtl.restart()
+    out
+}
+
+priv fn table() -> Vec<str> needs { durq.Disk, durq.DiskCtl } fails { durq.IoError, durq.log.Corrupt, durq.log.Torn, durq.core.BadRecord } {
+    let (snap, wal) = (durq.log.snapshot_name(20), durq.log.segment_name(20))
+    let out: Vec<str> = ["sound: ${with_file(snap, durq.Disk.read_all("/q/$snap")?)?}"]
+    for (name, head) in [(snap.clone(), 0u64), (wal.clone(), 16)] {
+        let b = durq.Disk.read_all("/q/$name")?
+        let at = head
+        while at < b.len() {
+            let end = match (try durq.log.frame_at(b, at)) { .Ok(f) => f.end, .Err(_) => b.len() }
+            // The last byte of the frame, then the first of its length.
+            for (what, where) in [("body", end - 1), ("length", at)] {
+                let bad = b.clone()
+                bad[where] = bad[where] ^ 255
+                out.push("${name[0..4]} $at $what: ${with_file(name, bad)?}")
+            }
+            at = end
+        }
+        for len in [0u64, 3, 20, b.len() - 50] { out.push("${name[0..4]} cut to $len: ${with_file(name, b[0..len])?}") }
+    }
+    let b = durq.Disk.read_all("/q/$wal")?
+    b[0] = 0
+    out.push("wal header: ${with_file(wal, b)?}")
+    // The segment before this one is gone, and so is what the newer snapshot said about job 5.
+    let before = durq.DiskCtl.save()
+    let old = durq.core.State.new()
+    old.adopt(job(5, "a", "k", 1, 5, .Leased))?
+    old.adopt(job(6, "a", "", 0, 5, .Ready))?
+    old.next_id = 7
+    put_new("/q/${durq.log.snapshot_name(12)}", durq.log.encode_snapshot(old, 12))?
+    let b = durq.Disk.read_all("/q/$snap")?
+    let at: u64 = 0
+    while at < b.len() {
+        let .Ok(f) = (try durq.log.frame_at(b, at)) else { break }
+        if f.kind == durq.log.T_SNAP_JOB_KEYED { b[f.end - 1] = 0 }
+        at = f.end
+    }
+    durq.Disk.remove("/q/$wal")?
+    out.push("older snapshot, no log: ${with_file(snap, b)?}")
+    durq.Disk.remove("/q/$snap")?
+    out.push("gone: ${with_file(durq.log.snapshot_name(12), durq.log.encode_snapshot(old, 12))?}")
+    durq.DiskCtl.restore(move before)
+    durq.DiskCtl.restart()
+    out
+}
+
+/// Each of the queue's files cut at each length. Any number of jobs may go, but none silently.
+test "a file cut anywhere loses no job silently" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill([1u8])?
+        for name in durq.Disk.list("/q")? {
+            if name == durq.log.NOTE { continue }
+            let b = durq.Disk.read_all("/q/$name")?
+            for len in 0..b.len() {
+                let before = durq.DiskCtl.save()
+                put("/q/$name", b[0..len])?
+                let (r, jobs) = rescue()?
+                let there: Set<u64> = Set.new()
+                for (id, _) in jobs { let _ = there.insert(id) }
+                for id in [1u64, 2, 4, 5, 6] {
+                    if there.contains(id) { continue }
+                    let told = r.unnamed > 0 || r.uncounted || id >= r.next && id - r.next < r.records
+                    for (a, b) in r.lost { if id >= a && id <= b { told = true } }
+                    assert told
+                }
+                assert !there.contains(3) || r.doubtful.contains(3)
+                durq.DiskCtl.restore(move before)
+                durq.DiskCtl.restart()
+            }
+        }
+    }
+}
+
+test "numbers that no queue could have are ignored" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let big: u64 = 2305843009213693952
+        let wal = durq.log.segment_name(1)
+        for id in [0u64, big] {
+            for r in [
+                add(id, ""), durq.core.Record.Lease { id, attempt: 1 }, .Ack { id, attempt: 1 }, .Drop { id, attempt: 1 }, .Revive { id, attempts: 1, run_at: 0 },
+            ] {
+                let got = given([(wal.clone(), log(1, [[add(1, "")], [r.clone()]]))])?
+                assert got == "1r0/2@200 a=0 b=0 lost [] unnamed 0 missing 0 next 2 new 2 at 3"
+            }
+        }
+        // The same in a damaged snapshot, where the job cannot go by its record.
+        let s = durq.core.State.new()
+        s.adopt(job(1, "a", "", 0, 2, .Ready))?
+        s.adopt(job(big, "a", "", 0, 2, .Ready))?
+        s.next_id = 2
+        let b = durq.log.encode_snapshot(s, 9)
+        let last = b.len() - 1
+        b[last] = b[last] ^ 255
+        let got = given([(durq.log.snapshot_name(9), b), (durq.log.segment_name(9), log(9, []))])?
+        assert got.starts_with("1r0/2@100 a=0 b=0 lost [] unnamed 0 missing 0 next 2 ")
+        // And in a sound one.
+        s.next_id = big + 1
+        let b = durq.log.encode_snapshot(s, 9)
+        let got = given([(durq.log.snapshot_name(9), b), (durq.log.segment_name(9), log(9, []))])?
+        assert got.starts_with("1r0/2@100 a=0 b=0 lost [] unnamed 0 missing 0 next ")
+        // A batch marker after damage.
+        let b = log(1, [[add(1, ""), add(2, "")]])
+        hurt(mut b, 2, false)?
+        let at = b.len()
+        durq.log.mark(mut b, at, big)
+        assert given([(wal.clone(), b)])?.contains(" missing 1 ")
+        // File names, too. What is written can be read again.
+        let refused: Option<str> = try given([(durq.log.segment_name(big), log(big, [[add(1, "")]]))])
+        assert refused is .None
+        let got = given([(durq.log.segment_name(big - 1), log(big - 1, [[add(1, "")]]))])?
+        assert got.contains("at ${big - 1}")
+    }
+}
+
+test "attempts at the edge leave a job dead, not lost" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let none = durq.core.Record.Enqueue { id: 2, queue: "a", payload: [], run_at: 200, max_attempts: 0, key: "" }
+        let got = given([(durq.log.segment_name(1), log(1, [[add(1, ""), none], [.Nack { id: 1, attempt: std.u32.MAX, run_at: 300 }]]))])?
+        assert got == "1d4294967295/4294967295@300 2d1/1@200 a=0 b=0 lost [] unnamed 0 missing 0 next 3 new 3 at 4"
+    }
+}
+
+test "each record leaves a job as it says" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let more: Vec<(Vec<durq.core.Record>, str)> = [
+            ([], "r0/2@200"), ([.Lease { id: 1, attempt: 1 }], "l1/2@200"), ([.Nack { id: 1, attempt: 1, run_at: 300 }], "r1/2@300"),
+            ([.Dead { id: 1, attempt: 2 }], "d2/2@200"), ([.Dead { id: 1, attempt: 2 }, .Revive { id: 1, attempts: 2, run_at: 400 }], "r2/4@400"),
+        ]
+        for (rs, want) in more {
+            let all: Vec<durq.core.Record> = [add(1, "")]
+            for r in rs { all.push(r.clone()) }
+            assert given([(durq.log.segment_name(1), log(1, [all]))])?.starts_with("1$want a=0 b=0 lost [] unnamed 0 missing 0 ")
+        }
+    }
+}
+
+test "what is missing between records is counted exactly where it can be" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let wal = durq.log.segment_name(1)
+        // Nothing at all.
+        assert given([(wal.clone(), log(1, []))])? == "a=0 b=0 lost [] unnamed 0 missing 0 next 1 new 1 at 1"
+        // A record of a kind there is not.
+        let b = log(1, [[add(2, ""), add(1, "")]])
+        let f = durq.log.begin(mut b, 200)
+        durq.log.seal(mut b, f)
+        assert given([(wal.clone(), b.clone())])? == "1?r1/3@200 2?r1/3@200 a=0 b=0 lost [] unnamed 0 missing 1 next 3 new 4 at 4 | record 3 at byte ${f} cannot be read"
+        // A job that only its lease tells of.
+        let b = log(1, [[add(1, "")], [add(2, "")], [.Lease { id: 2, attempt: 1 }]])
+        hurt(mut b, 3, false)?
+        assert given([(wal.clone(), b)])?.starts_with("1?r1/3@200 a=0 b=0 lost [(2, 2)] unnamed 0 missing 1 next 3 new 4 at 4")
+        // The last marker counts, though no record follows it.
+        let b = log(1, [[add(1, "")], [add(2, ""), add(3, "")], []])
+        hurt(mut b, 3, true)?
+        assert given([(wal.clone(), b)])?.starts_with("1?r2/4@200 3?r2/4@200 a=0 b=0 lost [(2, 2)] unnamed 0 missing 2 next 4 new 6 at 4")
+        // Zeros are not taken for records of no length.
+        let b = log(1, [[add(1, "")]])
+        for _ in 0..80 { b.push(0) }
+        assert given([(wal.clone(), b)])?.starts_with("1?r4/6@200 a=0 b=0 lost [] unnamed 0 missing 4 ")
+        let b = log(1, [[add(1, "")]])
+        for _ in 0..80 { b.push(0) }
+        durq.log.encode(mut b, .Lease { id: 1, attempt: 1 })
+        assert given([(wal.clone(), b)])?.starts_with("1?r5/7@200 a=0 b=0 lost [] unnamed 0 missing 5 ")
+        // Doubtful jobs are listed in order.
+        let b = log(1, [[add(40, ""), add(7, ""), add(23, ""), add(1, "")]])
+        let f = durq.log.begin(mut b, 200)
+        durq.log.seal(mut b, f)
+        durq.Disk.make_dir("/q")?
+        put_new("/q/$wal", b)?
+        assert durq.log.salvage("/q", "/new", .None)?.doubtful == [1, 7, 23, 40]
+    }
+}
+
+test "a segment missing from the middle is counted, and a snapshot the log reaches is not needed" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let got = given([
+            (durq.log.segment_name(1), log(1, [[add(1, ""), add(2, "")]])), (durq.log.snapshot_name(3), [1u8, 2, 3, 4, 5, 6]),
+            (durq.log.segment_name(5), log(5, [[add(4, "")]])),
+        ])?
+        assert got == "1?r2/4@200 2?r2/4@200 4r0/2@200 a=0 b=0 lost [(3, 3)] unnamed 0 missing 2 next 5 new 7 at 6 | records 3 to 4 are missing"
+    }
+}
+
+test "jobs lost with a snapshot are named if a later record names them" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let b = log(20, [[.Lease { id: 6, attempt: 1 }, .Lease { id: 3, attempt: 1 }, .Lease { id: 5, attempt: 1 }], [add(8, ""), add(9, ""), add(10, "")]])
+        hurt(mut b, 6, false)?
+        let got = given([(durq.log.snapshot_name(20), []), (durq.log.segment_name(20), b)])?
+        assert got.starts_with("8?r1/3@200 10r0/2@200 a=0 b=0 lost [(3, 3), (5, 5), (6, 6), (9, 9)] unnamed 0+ missing 1 next 11 ")
+    }
+}
+
+test "a record inside a payload does not replace a job already seen" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let fake: Vec<u8> = []
+        durq.log.encode(mut fake, .Enqueue { id: 1, queue: "a", payload: [66u8], run_at: 777, max_attempts: 9, key: "" })
+        let b = log(1, [[add(1, "")], [.Enqueue { id: 2, queue: "a", payload: fake, run_at: 200, max_attempts: 2, key: "" }], [add(3, "")]])
+        hurt(mut b, 3, true)?
+        let got = given([(durq.log.segment_name(1), b)])?
+        assert got.starts_with("1?r1/3@200 3r0/2@200 a=0 b=0 lost [(2, 2)] unnamed 0 missing 1 next 4 ")
+    }
+}
+
+/// Found by the simulator: 17 jobs went for one byte.
+test "a damaged length that leads to a later record does not take what it skips" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let s = durq.core.State.new()
+        for id in 1..=5u64 { s.adopt(job(id, "a", "", 0, 2, .Ready))? }
+        s.next_id = 6
+        let b = durq.log.encode_snapshot(s, 9)
+        let at: u64 = 0
+        loop {
+            let f = durq.log.frame_at(b, at)?
+            if f.kind == durq.log.T_SNAP_JOB { break }
+            at = f.end
+        }
+        // Over the next two jobs to the fourth.
+        let size = durq.log.frame_at(b, at)?.end - at
+        b[at] = b[at] + (2 * size).to_u8()
+        let got = given([(durq.log.snapshot_name(9), b), (durq.log.segment_name(9), log(9, []))])?
+        assert got.starts_with("2?r0/2@100 3?r0/2@100 4?r0/2@100 5?r0/2@100 a=0 b=0 lost [] unnamed 1 missing 0 next 6 ")
+        // The same in the last batch, where it would hide that more than one lease may be missing.
+        let b = log(1, [[add(1, "")], [.Lease { id: 1, attempt: 1 }, .Nack { id: 1, attempt: 1, run_at: 0 }, .Lease { id: 1, attempt: 2 }]])
+        let at = b.len() - 21 - 29 - 21
+        assert b[at] == 13
+        b[at] = 13 + 29
+        assert given([(durq.log.segment_name(1), b)])?.contains("missing 4 ")
+    }
+}

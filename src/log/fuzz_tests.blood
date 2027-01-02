@@ -278,3 +278,27 @@ test "recovery from arbitrary bytes refuses or gives a queue that works" (seed: 
         }
     }
 }
+
+test "salvage of arbitrary bytes gives a queue that works, and leaves them alone" (seed: u64, mut t: std.Tape) {
+    for _ in 0..4u64 {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            history(mut t)?
+            for _ in 0..1 + t.pick(3) { spoil(mut t)? }
+            durq.DiskCtl.restart()
+            let names = durq.Disk.list("/q")?
+            let was = [durq.Disk.read_all("/q/$n")? for n in names]
+            let got: Result<durq.log.Salvaged, durq.IoError> = try durq.log.salvage("/q", "/new", .None)
+            assert durq.Disk.list("/q")? == names && [durq.Disk.read_all("/q/$n")? for n in names] == was
+            let (segments, snapshots) = durq.log.survey(names)
+            if segments.len() + snapshots.len() == 0 { assert got is .Err(_) }
+            if got is .Err(_) { continue }
+            // Nothing is in doubt the second time.
+            let again = durq.log.salvage("/new", "/newer", .None)?
+            assert again.lines == [] && again.records == 0 && again.lost == [] && again.doubtful == []
+            durq.DiskCtl.restart()
+            let q = durq.Queue.open("/newer", small())?
+            defer q.abandon()
+            for _ in 0..12u64 { use_once(q, mut t)? }
+        }
+    }
+}

@@ -131,12 +131,13 @@ def check(binary, fixture):
                                              done=old["stats"]["done"] + len(old["ready"])), (fixture.name, after[q]["stats"], old["stats"])
 
 
-if sys.argv[1] == "--make":
-    for compacted in (False, True):
-        make(sys.argv[2], sys.argv[3], compacted)
-else:
-    found = sorted(p for p in FIXTURES.iterdir() if p.is_dir())
-    assert found
-    for f in found:
-        check(sys.argv[1], f)
-    print(f"upgrade: ok, {len(found)} directories from earlier versions")
+if __name__ == "__main__":
+    if sys.argv[1] == "--make":
+        for compacted in (False, True):
+            make(sys.argv[2], sys.argv[3], compacted)
+    else:
+        found = sorted(p for p in FIXTURES.iterdir() if p.is_dir())
+        assert found
+        for f in found:
+            check(sys.argv[1], f)
+        print(f"upgrade: ok, {len(found)} directories from earlier versions")

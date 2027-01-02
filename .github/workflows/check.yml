@@ -18,6 +18,7 @@ jobs:
               blood test
               ./durq sim --seeds 1000
               python3 scripts/upgrade.py ./durq
+              python3 scripts/salvage.py ./durq
           - name: server
             run: |
               python3 scripts/api.py ./durq

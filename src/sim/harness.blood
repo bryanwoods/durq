@@ -67,6 +67,11 @@ priv struct Run {
     /// The disk's change count when the queue failed, and how many more actions to try on it.
     priv failed: Option<(u64, u64)>,
     priv cut_seed: u64,
+    /// What was on the disk before it was damaged on purpose: where the log ended, whether it ended
+    /// without an unfinished write, and how many bytes were damaged since.
+    priv disk_end: u64,
+    priv disk_clean: bool,
+    priv flipped: u64,
     priv violation: Option<Violation>,
     priv hash: u64,
     priv tally: Tally,
@@ -521,6 +526,9 @@ priv fn try_chop(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
         _ => [(durq.core.mix(seed, i) % 256).to_u8() for i in at..bytes.len()],
     }
     durq.DiskCtl.chop(path, at, junk)
+    let whole = ends_at(path, first)
+    try_salvage(mut c, .Some(whole))
+    if c.violation is .Some(_) { return }
     // The records still whole. Zeros over zeros do no damage.
     let now = durq.Disk.read_all(path) ?? []
     let ends = first
@@ -546,6 +554,117 @@ priv fn try_chop(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
     }
 }
 
+/// Where the good records at the start of a segment end.
+priv fn ends_at(path: str, first: u64) -> u64 needs { durq.Disk } {
+    let now: Vec<u8> = durq.Disk.read_all(path) ?? []
+    let (ends, from) = (first, durq.log.SEGMENT_HEAD)
+    while from < now.len() {
+        let next: Result<durq.log.Frame, durq.log.Torn> = try durq.log.frame_at(now, from)
+        let .Ok(f) = next else { break }
+        if f.kind != durq.log.T_BATCH { ends += 1 }
+        from = f.end
+    }
+    ends
+}
+
+priv fn look_at_disk(mut c: Run) needs { durq.Disk } {
+    let (segments, _) = durq.log.survey(durq.Disk.list(DIR) ?? [])
+    if segments.len() == 0 { c.disk_end = c.base_lsn; c.disk_clean = true; return }
+    let first = segments[segments.len() - 1]
+    let path = "$DIR/${durq.log.segment_name(first)}"
+    let b: Vec<u8> = durq.Disk.read_all(path) ?? []
+    c.disk_end = ends_at(path, first)
+    let at = durq.log.SEGMENT_HEAD
+    while at < b.len() { let n: Result<durq.log.Frame, durq.log.Torn> = try durq.log.frame_at(b, at); let .Ok(f) = n else { break }; at = f.end }
+    c.disk_clean = at == b.len()
+}
+
+/// What the model holds after the first records of this life, as a restart would find it.
+priv fn model_at(c: Run, lsn: u64) -> Model {
+    let m = c.base.clone()
+    m.fuel = lsn - c.base_lsn
+    for o in c.ops {
+        if m.fuel == 0 { break }
+        let _ = ask_model(mut m, o.0, o.1)
+    }
+    m.fuel = std.u64.MAX
+    m.crash()
+    m
+}
+
+/// Salvages the directory as it is into another, and holds the result against the model. `cut` is the
+/// first record missing if the end of the log is gone.
+priv fn try_salvage(mut c: Run, cut: Option<u64>) needs { durq.Disk, durq.DiskCtl } {
+    let here = durq.DiskCtl.save()
+    durq.DiskCtl.resize(std.u64.MAX)
+    let names: Vec<str> = durq.Disk.list(DIR) ?? []
+    let was = [durq.Disk.read_all("$DIR/$n") ?? [] for n in names]
+    let got: Result<durq.log.Salvaged, str> = try { .Ok(durq.log.salvage(DIR, "/salvaged", c.canary)?) } catch { durq.IoError { op, path, why } => .Err("$op $path: $why") }
+    if (durq.Disk.list(DIR) ?? []) != names || [durq.Disk.read_all("$DIR/$n") ?? [] for n in names] != was { violate(mut c, "I7", "salvage changed the damaged queue") }
+    match move got {
+        .Err(why) => violate(mut c, "I7", "could not salvage: $why"),
+        .Ok(r) => compare_salvaged(mut c, r, cut),
+    }
+    durq.DiskCtl.restore(move here)
+    durq.DiskCtl.restart()
+}
+
+priv fn compare_salvaged(mut c: Run, r: durq.log.Salvaged, cut: Option<u64>) needs { durq.Disk } {
+    let .Some(q) = (try_open(mut c)) else { return }
+    defer q.abandon()
+    let end = c.disk_end
+    // What is gone beyond the note leaves no sign, so there the log is only known up to the cut.
+    let told = match cut { .Some(n) => std.num.max(n, std.num.min(end, durq.log.read_note(DIR))), .None => end }
+    // The model does not go back past the last recovery.
+    if told < c.base_lsn || (cut ?? told) < c.base_lsn { return }
+    let truth = model_at(c, told)
+    let kept = model_at(c, match cut { .Some(n) => n, .None => end })
+    let why: Option<str> = q.audit { s, _ =>
+        let wrong: Option<str> = .None
+        let unnamed: u64 = 0
+        for e in truth.all {
+            let reported = false
+            for (a, b) in r.lost { if e.id >= a && e.id <= b { reported = true } }
+            match s.jobs.get_view(e.id) {
+                .None => {
+                    if e.id >= r.next && e.id - r.next < r.records { reported = true }
+                    if !reported && e.id <= kept.count {
+                        unnamed += 1
+                        if unnamed > r.unnamed { wrong = .Some("job ${e.id} is gone and salvage did not say so") }
+                    }
+                    if cut is .Some(_) && e.id <= kept.count { wrong = .Some("job ${e.id} is intact and was not salvaged") }
+                },
+                .Some(j) => {
+                    if reported { wrong = .Some("job ${e.id} was called lost and is there") }
+                    if j.queue != e.queue || j.payload != e.payload { wrong = .Some("job ${e.id} was salvaged with the wrong contents") }
+                    if j.attempt < e.attempt { wrong = .Some("job ${e.id} was salvaged at attempt ${j.attempt}, but ${e.attempt} was given out") }
+                    if !r.doubtful.contains(e.id) && (j.attempt != e.attempt || j.key != e.key || r.records == 0 && (j.max_attempts != e.max_attempts || j.run_at != e.run_at || (j.phase is .Dead) != (e.fate is .Dead))) {
+                        wrong = .Some("job ${e.id} was salvaged as it never was, without a word: attempt ${j.attempt} of ${j.max_attempts} at ${j.run_at}, not ${e.attempt} of ${e.max_attempts} at ${e.run_at}")
+                    }
+                },
+            }
+        }
+        for id in s.jobs.keys() {
+            if truth.find(id) is .None && !r.doubtful.contains(id) { wrong = .Some("job $id was finished and came back without a word") }
+            if id > truth.count && cut is .None && c.disk_clean { wrong = .Some("job $id never existed") }
+        }
+        if s.next_id <= truth.count { wrong = .Some("job ids would be given out again from ${s.next_id}") }
+        let gone = r.unnamed
+        for (a, b) in r.lost { gone += b - a + 1 }
+        if cut is .None && c.disk_clean && gone > c.flipped { wrong = .Some("$gone jobs were lost to ${c.flipped} damaged bytes") }
+        if c.flipped == 0 && cut is .None && (r.doubtful.len() > 0 || r.records > 0) && c.disk_clean { wrong = .Some("doubts about a sound log") }
+        wrong
+    }
+    if why is .Some(w) { violate(mut c, "I7", w) }
+}
+
+priv fn try_open(mut c: Run) -> Option<durq.Queue> needs { durq.Disk } {
+    try { .Some(durq.Queue.open("/salvaged", config(c))?) } catch {
+        durq.IoError { op, path, why } => { violate(mut c, "I7", "cannot open what was salvaged: $op $path: $why"); .None },
+        durq.log.Corrupt { file, why } => { violate(mut c, "I7", "cannot open what was salvaged: $file: $why"); .None },
+    }
+}
+
 priv fn next_of(q: durq.Queue) -> u64 {
     let lsn: u64 = 0
     let _ = q.audit { _, next => lsn = next; .None }
@@ -556,6 +675,10 @@ priv fn expect_refusal(mut c: Run, path: str, at: u64) needs { durq.Disk, durq.D
     durq.DiskCtl.rot(path, at)
     c.tally.rotted += 1
     note(mut c, "    byte $at of $path rots")
+    c.flipped = 1
+    try_salvage(mut c, .None)
+    c.flipped = 0
+    if c.violation is .Some(_) { return }
     // Twice, as a supervisor that restarts the server would.
     let refused = true
     for _ in 0..2u64 {
@@ -582,6 +705,9 @@ priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, 
     }
     if rot is .Some(seed) {
         let before = durq.DiskCtl.save()
+        look_at_disk(mut c)
+        try_salvage(mut c, .None)
+        if c.violation is .Some(_) { return .None }
         if seed % 3 == 0 { try_chop(mut c, seed / 3) } else { try_rot(mut c, seed / 3) }
         durq.DiskCtl.restore(move before)
         durq.DiskCtl.restart()
@@ -657,7 +783,7 @@ pub fn run_with(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, look_inside
             seed, climate: Climate.of(seed), canary, keep: keep.clone(), at: 0, id: 0,
             mono: 1000 * SECOND, wall: 1700000000000000000, base: Model.new(), base_lsn: 1, ops: [], head: Model.new(),
             promised: 1, issued: 1, waiting: [], held: [[], [], [], []], acks: Map.new(), failed: .None, cut_seed: 0,
-            violation: .None, hash: seed, look_inside, tracing, recording, trace: [],
+            disk_end: 1, disk_clean: true, flipped: 0, violation: .None, hash: seed, look_inside, tracing, recording, trace: [],
             tally: Tally.zero(),
         }
         let next = reopen(mut c)

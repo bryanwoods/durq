@@ -65,19 +65,11 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
                 s.set_done(r.text(body)?, done)
             },
             T_SNAP_JOB | T_SNAP_JOB_KEYED => {
-                let id = r.u64(body)?
-                let run_at = r.u64(body)?.to_i64()
-                let attempt = r.u32(body)?
-                let max_attempts = r.u32(body)?
-                if r.end - r.at < 1 { fail Torn { at } }
-                r.at += 1
-                let phase: durq.core.Phase = match body[r.at - 1] { 0 => .Ready, 1 => .Leased, 2 => .Dead, _ => fail Torn { at } }
-                let queue = r.text(body)?
-                let payload = r.bytes(body)?
-                let key = if f.kind == T_SNAP_JOB_KEYED { r.text(body)? } else { "" }
-                if id >= next_id { fail Torn { at } }
-                let job = durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 0 }
+                let job = decode_job(body, f)?
+                if job.id >= next_id { fail Torn { at } }
                 s.adopt(move job) catch { _ => fail Torn { at } }
+                at = f.end
+                continue
             },
             _ => fail Torn { at },
         }
@@ -87,4 +79,20 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
     if s.jobs.len() != count { fail Torn { at: end } }
     s.next_id = next_id
     s
+}
+
+priv fn decode_job(b: [u8], f: Frame) -> durq.core.Job fails { Torn } {
+    let r = Fields.of(f)
+    let id = r.u64(b)?
+    let run_at = r.u64(b)?.to_i64()
+    let attempt = r.u32(b)?
+    let max_attempts = r.u32(b)?
+    if r.end - r.at < 1 { fail Torn { at: r.at } }
+    r.at += 1
+    let phase: durq.core.Phase = match b[r.at - 1] { 0 => .Ready, 1 => .Leased, 2 => .Dead, _ => fail Torn { at: r.at } }
+    let queue = r.text(b)?
+    let payload = r.bytes(b)?
+    let key = if f.kind == T_SNAP_JOB_KEYED { r.text(b)? } else { "" }
+    if r.at != r.end { fail Torn { at: r.at } }
+    durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 0 }
 }

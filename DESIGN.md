@@ -54,6 +54,17 @@ Logs from before batches were marked get an older, weaker rule: any bad record i
 
 Compaction starts a new segment, writes a snapshot to a temporary file, fsyncs it, renames it, fsyncs the directory, and only then deletes what the snapshot replaces.
 
+## Salvage
+
+`durq salvage` reads a directory that recovery refuses and writes a new one. Two rules decide what it does where records are missing:
+
+- **Doubt never removes a job.** A missing record may have finished any job from before it. Those are kept and reported. A later record about the job settles the doubt, as does another job added with the same key.
+- **Doubt never reissues a token.** A missing record may have leased the job, so its attempt number and its limit both go up by the number of records missing.
+
+Batch markers say which records a damaged stretch held. Damaged records are stepped over by their own lengths, if that leads exactly to the next marker with the right number of records, or, where there is no marker to count by, if it skips no intact record. If not, intact records are looked for in between. Since a payload can hold bytes that look like records, what is found that way may add a job and do nothing else.
+
+Jobs are numbered in sequence, so a number that no record shows is a job that is lost. A job lost from a damaged snapshot can only be counted, or, if the snapshot's own count is damaged too, only be said to be possible. A payload made on purpose to hold a snapshot's job record could take the place of its own job in that count.
+
 ## Time
 
 Lease deadlines use monotonic time and are never logged. A restart ends every lease. `run_at` uses wall time, so a clock jump can make a job early or late but cannot break a lease.
@@ -99,7 +110,7 @@ After every step the queue's answer is compared with the model's. After every cr
 
 ### Planted bugs
 
-A simulator that finds nothing proves nothing, so `durq sim --canaries` plants fifteen known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
+A simulator that finds nothing proves nothing, so `durq sim --canaries` plants seventeen known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
 
 Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways. The note now also catches some of what the bugs in recovery let through, so fewer seeds catch those than before there was one.
 
@@ -120,6 +131,8 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 | Delete a half-created segment before reading the one behind it | 27 | I7 |
 | Note a batch as durable before its fsync | 68 | I1 |
 | Ignore the note | 91 | I7 |
+| Salvage without skipping attempts | 78 | I7 |
+| Salvage without listing lost jobs | 86 | I7 |
 
 ## Not checked
 

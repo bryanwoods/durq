@@ -1,6 +1,16 @@
 # Mutants that change nothing a test could or should notice, by reason. scripts/mutate.py skips them.
 
 # The same number either way: at the edge both branches give the same result.
+3bec5c0b  src/log/salvage.blood  priv fn add32(a: u32, b: u64) -> u32 { if b >= (std.u32.MAX - a).to_u64() { std.u32.MAX } else { a + b.to_u32() } }
+35421c4b  src/log/salvage.blood  let stop = if b.len() <= 4 { 0 } else { b.len() - 4 }
+3aced63f  src/log/salvage.blood  let stop = if b.len() < 5 { 0 } else { b.len() - 4 }
+0cb08ae7  src/log/salvage.blood  if first >= at { at = bridge(mut k, bad, at, first) }
+5f5acee1  src/log/salvage.blood  for (lsn, _) in bad { if lsn >= at { at = bridge(mut k, bad, at, lsn) } }
+697c533f  src/log/salvage.blood  if end >= base { gap(mut k, end - std.num.min(end, std.num.max(lsn, base))) }
+0e545088  src/log/salvage.blood  let (count, next_id): (Option<u64>, u64) = (.None, 1)
+775f171b  src/log/salvage.blood  let (segments, snapshots) = survey([n.clone() for n in names if (lsn_in(n, "wal-", ".seg") ?? lsn_in(n, "snap-", ".snap") ?? 1) < LIMIT])
+65bdabdf.1  src/log/salvage.blood  while at <= stop {
+92749ac7  src/log/salvage.blood  if end >= base {
 0da21e5d  src/core/backoff.blood  if delay > room { std.i64.MAX } else { wall + delay.to_i64() }
 4333f446  src/core/machine.blood  let deadline = if lease_for >= std.u64.MAX - now.mono { std.u64.MAX } else { now.mono + lease_for }
 ab45f24f  src/core/machine.blood  let at = if by >= std.u64.MAX - j.deadline { std.u64.MAX } else { j.deadline + by }
@@ -10,13 +20,16 @@ e5c0a8ff  src/queue.blood  priv fn less(a: u64, b: u64) -> u64 { if a >= b { a -
 e15dccda  src/core/backoff.blood  if base > BACKOFF_CAP_NS { base = BACKOFF_CAP_NS; break }
 
 # The value is never used, or is always overwritten before it is read.
+d055c8b2  src/log/salvage.blood  id, queue: queue.clone(), key: key.clone(), payload: payload.clone(), run_at, attempt: 0, max_attempts, phase: .Ready, deadline: 1,
+d055c8b2.1  src/log/salvage.blood  id, queue: queue.clone(), key: key.clone(), payload: payload.clone(), run_at, attempt: 0, max_attempts, phase: .Ready, deadline: 1,
+28d7617a  src/log/salvage.blood  max_attempts: j.max_attempts, phase: j.phase, deadline: 1,
+32104ceb  src/log/snapshot.blood  durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 1 }
 0662516a  src/core/state.blood  shift(mut s, id, .Leased, attempt, run_at, 1)
 296b561b  src/core/state.blood  max_attempts, phase: .Ready, deadline: 1,
 dd8fb455  src/core/state.blood  shift(mut s, id, .Dead, attempt, run_at, 1)
 214436c5  src/core/state.blood  shift(mut s, id, .Ready, attempt, run_at, 1)
 214436c5.1  src/core/state.blood  shift(mut s, id, .Ready, attempt, run_at, 1)
 e5729d42  src/core/state.blood  shift(mut s, t.id, if spent { Phase.Dead } else { Phase.Ready }, t.attempt, run_at, 1)
-e70fc3ab  src/log/snapshot.blood  let job = durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 1 }
 2fce771c  src/core/state.blood  .Dead => { l.stats.dead += 1; l.dead.insert(due.id, false) },
 7bf8c184  src/core/state.blood  .Ready => { l.stats.ready += 1; l.line.insert(due, false) },
 af14a801  src/core/state.blood  if phase is .Leased { s.expiries.insert(Expiry { at: deadline, id: due.id }, false) }
@@ -36,8 +49,23 @@ dddf8a9e  src/queue.blood  ()
 d4cafc78  src/log/snapshot.blood  if b.len() < 4 { fail Torn { at: 1 } }
 
 # Refused by the next check instead, for another reason.
-12f054f2  src/log/snapshot.blood  if r.end - r.at <= 1 { fail Torn { at } }
-66a743b2  src/log/snapshot.blood  if r.end - r.at < 2 { fail Torn { at } }
+cd6c7083  src/log/salvage.blood  len >= 0 && len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+d2a85bb7  src/log/salvage.blood  len > 0 || len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+dc68b59f  src/log/salvage.blood  len > 0 && len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] >= 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+dd05a012  src/log/salvage.blood  len > 0 && len <= stop - s - FRAME_HEAD || b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+ef6bb85a  src/log/salvage.blood  len > 0 && len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 || b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+928f4ac2  src/log/salvage.blood  len > 0 && len <= stop - s + FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+979a802a  src/log/salvage.blood  len > 1 && len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+9d7c4f58  src/log/salvage.blood  len > 0 && len <= stop + s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+363fe0b7.1  src/log/salvage.blood  if stop - s < FRAME_HEAD + 2 { break }
+4a0c1ad9.1  src/log/salvage.blood  if stop - s <= FRAME_HEAD + 1 { break }
+1e3eb129  src/log/snapshot.blood  if r.end - r.at < 2 { fail Torn { at: r.at } }
+4afdf0e4  src/log/snapshot.blood  if r.end - r.at <= 1 { fail Torn { at: r.at } }
+363fe0b7  src/log/salvage.blood  if stop - s < FRAME_HEAD + 2 { break }
+4a0c1ad9  src/log/salvage.blood  if stop - s <= FRAME_HEAD + 1 { break }
+523e5bd9  src/log/salvage.blood  if b[at + FRAME_HEAD] != T_BATCH && std.bytes.load_u32_le(b, at) != 17 { continue }
+4dff10e0  src/log/salvage.blood  if stop - at < FRAME_HEAD + 2 { return .None }
+52cc5737  src/log/salvage.blood  if stop - at <= FRAME_HEAD + 1 { return .None }
 7e197437  src/log/snapshot.blood  if b.len() < 5 { fail Torn { at: 0 } }
 fe549860  src/log/snapshot.blood  if b.len() <= 4 { fail Torn { at: 0 } }
 bf02c8eb  src/log/recovery.blood  if segments.len() > 0 && segments[segments.len() - 1] >= durq.core.MAX_COUNT { fail Corrupt { file: segment_name(segments[segme...
@@ -47,6 +75,9 @@ bf06b500  src/log/recovery.blood  if segments.len() > 1 && segments[segments.len
 668d07b9  src/core/state.blood  s.expiries.for_each_range(.Unbounded, .Excluded(Expiry { at: mono, id: std.u64.MAX })) { k, _ =>
 
 # Slower, with the same result: it looks at more places, wakes more callers, or writes a file again.
+cadbf66f  src/log/salvage.blood  for i in 0..segments.len() { if segments[i] < base { start = i } }
+d712c860  src/log/salvage.blood  while at <= stop && broken.insert(at) {
+f24ed7be  src/log/salvage.blood  while at < stop || broken.insert(at) {
 33196f8b  src/log/record.blood  if b[at + FRAME_HEAD] != T_BATCH && std.bytes.load_u32_le(b, at) != 17 { continue }
 b11d9f9e  src/log/record.blood  let at = b.len() - MARK + 2
 0aee7bdb  src/queue.blood  else if !heir { heir = false; wake.push_linear(move x) }
@@ -70,3 +101,16 @@ cd20d544.4  src/queue.blood  ()
 
 # Only how much memory is set aside at first.
 6071e63b  src/log/snapshot.blood  let out = Vec.with_capacity<u8>(s.live_bytes + 257)
+
+# No whole frame starts within a byte of a damaged one, none is as long as the limit, and no queue finished as many jobs as it has records.
+cbc172ac  src/log/salvage.blood  else { for f in run_up_to(b, at + 2, stop) { frames.push((f, false)) } }
+ebd5df39  src/log/salvage.blood  let (stop, next): (u64, Option<u64>) = match next_batch(b, at - 1) { .Some((s, n)) => (s, .Some(n)), .None => (b.len(), upto) }
+92fccc65  src/log/salvage.blood  if !counted && holds_frame(b, at + 2, at + FRAME_HEAD + len) { return .None }
+4f005cd6  src/log/salvage.blood  let found = run_up_to(b, at + 2, stop)
+998a7e67  src/log/salvage.blood  let found = run_up_to(b, at - 1, stop)
+706a8c27  src/log/salvage.blood  let (stop, next): (u64, Option<u64>) = match next_batch(b, at + 2) { .Some((s, n)) => (s, .Some(n)), .None => (b.len(), upto) }
+7446ddc9  src/log/salvage.blood  if len == 0 || len >= MAX_FRAME || len > stop - at - FRAME_HEAD { return .None }
+54e5c974  src/log/salvage.blood  let _: Result<(), Torn> = try { let n = r.u64(b)?; let q = r.text(b)?; if n <= lsn { k.done.insert(move q, n) } }
+
+# The simulated disk does not need its directories made. scripts/salvage.py notices.
+2ef614d4  src/log/salvage.blood  ()

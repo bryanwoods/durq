@@ -129,7 +129,7 @@ def tlc(module, constants, invariants="", properties="", spec="Spec", workers=2,
 def main():
     ask = argparse.ArgumentParser(description=__doc__)
     ask.add_argument("--full", action="store_true")
-    ask.add_argument("--only", default="")
+    ask.add_argument("--only", default="", help="a regular expression for the names to check")
     ask.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     a = ask.parse_args()
     java(), jar()
@@ -145,7 +145,7 @@ def main():
         return ok, f"{'caught' if ok else 'MISSED'}  {b[2]}/{b[0]} ({b[1]}): {broke}", out
 
     work = [(good, m) for m in (FULL if a.full else QUICK)] + [(bad, b) for b in BUGS]
-    work = [(f, x) for f, x in work if a.only.lower() in f"{x[0]} {x[2]}".lower()]
+    work = [(f, x) for f, x in work if re.search(a.only, f"{x[0]} {x[2]}", re.I)]
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
         for ok, line, out in pool.map(lambda w: w[0](w[1]), work):
