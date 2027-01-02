@@ -117,3 +117,7 @@ ebd5df39  src/log/salvage.blood  let (stop, next): (u64, Option<u64>) = match ne
 
 # Only makes the filesystem give the room back sooner. The simulated disk does so at once.
 79e93808  src/log/recovery.blood  ()
+
+# Where the tests let another thread in. Does nothing in production.
+669551d0  src/queue.blood  Clock.turn()
+669551d0.2  src/queue.blood  Clock.turn()

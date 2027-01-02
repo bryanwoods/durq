@@ -456,12 +456,19 @@ priv fn gather(q: Queue) needs { Clock } {
     while q.mem.with({ s => s.batch_records }) < q.cfg.batch_records && Clock.mono_now() < until { Clock.sleep(slice) }
 }
 
-/// Housekeeping for a queue that may be idle: ends leases that ran out and notices freed disk space.
-/// Call it about once a second.
+/// Housekeeping: ends leases that ran out, notices freed disk space, and syncs the note of how far the log
+/// is durable. Call it about once a second.
 pub fn Queue.tick(q: Queue) needs { Disk, Clock, Random } fails { QueueFailed } {
     let lsn = q.submit_sweep()?
     q.wait(lsn)?
+    q.sync_note()
     q.refresh_free()
+}
+
+/// So that after a power loss the note covers all but the last moments. Free if nothing was committed since.
+/// A failed queue leaves the disk alone.
+pub fn Queue.sync_note(q: Queue) needs { Disk } {
+    q.io.with { mut w => if q.failure() is .None { w.note.sync() } }
 }
 
 /// Looks again at how much disk space is free. Every commit does this too.

@@ -1,0 +1,25 @@
+replay: durq sim --replay sim1:2000113:none:1-2,6,10,12,14,17-18,20,29-30,34
+broke:  I8, a failed queue changed the disk
+shrunk: 1000 steps to 12 in 68 runs
+
+steps
+  1: the disk will fail: Fault.SyncDirDropsData, after 0 more
+  2: enqueue on q1, 38 bytes, due in 2 s, 4 attempts
+  6: enqueue on q0, 2 bytes, due in 0 s, 3 attempts
+  10: commit
+  12: enqueue on q0, 31 bytes, due in 0 s, 2 attempts
+  14: enqueue on q0, 13 bytes, due in 0 s, 3 attempts
+  17: enqueue on q0, 17 bytes, due in 0 s, 1 attempts
+  18: enqueue on q1, 37 bytes, due in 0 s, 2 attempts
+  20: worker 1 leases up to 1 from q0 for 2 s
+  29: commit
+      the queue failed: sync_dir /q: injected: I/O error, changes dropped
+  30: tick
+  VIOLATION I8: a failed queue changed the disk
+
+disk
+  wal-00000000000000000001.seg: 2 records from 1, 164 bytes, ok
+    1  enqueue job 1 on beta, 38 bytes, run_at 1700000002000000000, max_attempts 4
+    2  enqueue job 2 on alpha, 2 bytes, run_at 1700000000000000000, max_attempts 3
+  wal-00000000000000000003.seg: 0 records from 3, 16 bytes, ok
+  durable: every record before 3 was safely written

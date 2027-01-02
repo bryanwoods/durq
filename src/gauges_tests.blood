@@ -297,3 +297,40 @@ test "the log is compacted once it is four times the live data" {
         assert q.gauges().wal_bytes == on_disk()?.0
     }
 }
+
+/// Nothing is shown before it is durable, whichever way somebody looks. Metrics are the exception.
+test "every read and refusal waits for what it shows" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config {})?
+        defer q.abandon()
+        let add = q.enqueue("q", [1u8], durq.EnqueueOpts {})?
+        for way in 0..9u64 {
+            let lsn = q.submit_enqueue("q", [2u8], durq.EnqueueOpts {})?.lsn
+            assert !q.is_durable(lsn)?
+            let _ = q.gauges()
+            let _ = q.queues_now()?
+            assert !q.is_durable(lsn)?
+            let t = durq.core.Token { id: add.id, attempt: 7 }
+            let refused = false
+            try {
+                match way {
+                    0 => { let _ = q.stats("q")? },
+                    1 => { let _ = q.dead("q", 0, 9)? },
+                    2 => { let _ = q.queues()? },
+                    3 => q.ack(t)?,
+                    4 => q.nack(t, .None)?,
+                    5 => q.extend(t, 1)?,
+                    6 => q.revive(add.id, 1)?,
+                    7 => q.drop_job(999)?,
+                    _ => { let _ = q.lease("none", 1, 1)? },
+                }
+            } catch { durq.core.Reject.StaleLease | durq.core.Reject.NotDead | durq.core.Reject.NoJob => refused = true, _ => ? }
+            assert refused == (way >= 3 && way < 8) && q.is_durable(lsn)?
+        }
+        // What is wrong with the request itself shows nothing.
+        let lsn = q.submit_enqueue("q", [2u8], durq.EnqueueOpts {})?.lsn
+        let refused = false
+        try { let _ = q.enqueue("q", [], durq.EnqueueOpts { max_attempts: 0 })? } catch { durq.core.Reject.BadAttempts => refused = true, _ => ? }
+        assert refused && !q.is_durable(lsn)?
+    }
+}

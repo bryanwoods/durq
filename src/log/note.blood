@@ -2,8 +2,8 @@
 /// log looks just like an unfinished write, and recovery would trim acknowledged records with it. The
 /// note tells them apart: a log that ends before it has lost something.
 ///
-/// It is written after a batch's fsync and is not synced itself, so a power loss can leave an older note
-/// or none. Every version of it was true when written and stays true, because records never leave the log
+/// It is written after a batch's fsync. It is synced itself only about once a second and after it was
+/// emptied, so a power loss can leave an older note, or none if it comes while the note is emptied. Every version of it was true when written and stays true, because records never leave the log
 /// uncounted, so an old one only notices less. It holds small frames, each with its own checksum. The last good
 /// one counts, so a torn write costs only the newest.
 namespace durq.log
@@ -18,6 +18,8 @@ pub struct Note {
     priv len: u64,
     /// The file is emptied rather than grow past this.
     priv limit: u64,
+    /// Whether anything was written since the last sync.
+    priv dirty: bool,
 }
 
 /// How long the note may get, for a queue that keeps `reserve` bytes free besides.
@@ -42,10 +44,9 @@ pub fn read_note(dir: str) -> u64 needs { durq.Disk } { noted(durq.Disk.read_all
 pub fn Note.start(dir: str, lsn: u64, limit: u64) -> Note needs { durq.Disk } {
     let file: Option<durq.FileId> = try durq.Disk.open_append("$dir/$NOTE")
     // Full, so that the first write empties it of whatever a crash left.
-    let n = Note { file, len: limit, limit }
+    let n = Note { file, len: limit, limit, dirty: false }
+    // This syncs it. Its name has to be durable too, once per start.
     n.write(lsn)
-    // Once per start, so that the file and its name are there from now on.
-    n.sync()
     if n.works() { try { durq.Disk.sync_dir(dir)? } catch { _ => n.stop() } }
     n
 }
@@ -58,15 +59,22 @@ pub fn Note.write(mut n: Note, lsn: u64) needs { durq.Disk } {
     out.push_u64_le(lsn)
     seal(mut out, at)
     try {
-        if n.len + NOTE_FRAME > n.limit { durq.Disk.truncate(f, 0)?; n.len = 0 }
+        let full = n.len + NOTE_FRAME > n.limit
+        if full { durq.Disk.truncate(f, 0)?; n.len = 0 }
         durq.Disk.append(f, out)?
         n.len += NOTE_FRAME
+        n.dirty = true
+        // Until this is done, a power loss may leave no note at all.
+        if full { n.sync() }
     } catch { _ => n.stop() }
 }
 
-/// Makes the note durable. Done where it costs next to nothing: when a segment is finished, and on closing.
+/// Makes the note durable, if it is not. Done where it costs next to nothing: once a second, when a segment
+/// is finished, and on closing.
 pub fn Note.sync(mut n: Note) needs { durq.Disk } {
+    if !n.dirty { return }
     let .Some(f) = n.file else { return }
+    n.dirty = false
     try { durq.Disk.sync(f)? } catch { _ => n.stop() }
 }
 

@@ -49,13 +49,13 @@ Batches are written one at a time, each only after the one before is durable. So
 
 **Damage that reaches the end.** If the damage runs to the end of the newest segment, no intact batch follows it, and it looks exactly like an unfinished write. It may cover many batches, and a file cut short between two of them shows no bad byte at all. Older segments are not affected, because the next one says where they must end. So a small file beside the log, `durable`, notes the first record number not yet known to be durable. If the intact log ends before that, recovery refuses to open and changes nothing.
 
-- **When it is written.** After a batch's fsync succeeds and before anybody is answered. It is not synced then. It is synced, at no cost to most commits, when the queue opens or closes and when a segment is finished.
-- **Why it causes no false refusal.** Each note was true when written and stays true, since a durable record is never dropped. A lost, torn or old note therefore claims less than the truth, never more. Notes are appended as checksummed frames and the last intact one counts, so a torn write does not harm the one before. The file is emptied when it reaches 4 KiB.
+- **When it is written.** After a batch's fsync succeeds and before anybody is answered. It is not synced then, but about once a second if anything was committed, when the queue opens or closes, and when a segment is finished. Each of these holds up one commit for one fsync.
+- **Why it causes no false refusal.** Each note was true when written and stays true, since a durable record is never dropped. A lost, torn or old note therefore claims less than the truth, never more. Notes are appended as checksummed frames and the last intact one counts, so a torn write does not harm the one before. The file is emptied when it reaches 4 KiB, every 240 commits, and synced at once, because until then a power loss may leave no note.
 - **When it fails.** If the note cannot be written, the queue goes on without it until the next start, and `durq_note_ok` shows 0. A missing or unreadable note means recovery works as it did before there was one.
 - **After running an older version.** That version ignores the note, which is then behind and notices less until a newer one opens the queue.
 - **What can put it ahead of the log.** Copying the directory while the server runs, restoring only some of the files, or deleting segments. The refusal is then right: records are missing. Deleting `durable` accepts the loss.
 
-What stays undetected: damage that reaches the end of the newest segment when everything it took was newer than the note. After a power loss those can be all the batches in that segment.
+What stays undetected: damage that reaches the end of the newest segment when everything it took was newer than the note. After a power loss those are the batches of about the last second, or all the batches in that segment if the power went while the note was being emptied.
 
 Logs from before batches were marked get an older, weaker rule: any bad record in the last segment is trimmed, unless the note covers it.
 

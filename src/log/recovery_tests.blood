@@ -318,6 +318,30 @@ test "the note's limit and its frames" {
     }
 }
 
+/// A power loss takes the note back no further than the last time it was synced, even if it was emptied since.
+test "housekeeping makes the note durable" (seed: u64) {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        // Room for two notes and for a hundred.
+        for limit in [34u64, 1700] {
+            let kept = 2 + seed % 7
+            {
+                let q = durq.Queue.open("/n$limit", durq.Config { reserve_bytes: limit * 4 })?
+                defer q.abandon()
+                for _ in 0..1 + seed % 7 { let _ = q.enqueue("a", [1u8], durq.EnqueueOpts {})? }
+                q.tick()?
+                assert durq.log.read_note("/n$limit") == kept
+                // Nothing new, nothing to sync.
+                durq.DiskCtl.arm(durq.Fault.Sync, 0)
+                q.tick()?
+                assert durq.DiskCtl.disarm()
+                for _ in 0..seed / 7 % 9 { let _ = q.enqueue("a", [1u8], durq.EnqueueOpts {})? }
+            }
+            durq.DiskCtl.crash(seed)
+            assert durq.log.read_note("/n$limit") >= kept
+        }
+    }
+}
+
 /// So a power loss never takes the note back further than the start of the newest segment.
 test "finishing a segment makes the note durable" {
     provide { durq.SimDisk(), durq.SimTime() } {

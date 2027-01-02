@@ -148,7 +148,7 @@ priv fn ask_model(mut m: Model, op: Op, now: durq.core.Now) -> Answer {
 }
 
 /// `.None` when the queue has failed.
-priv fn ask_queue(mut c: Run, q: durq.Queue, op: Op) -> Option<(Answer, u64)> needs { durq.Clock, durq.Random } {
+priv fn ask_queue(mut c: Run, q: durq.Queue, op: Op) -> Option<(Answer, u64)> needs { durq.Disk, durq.Clock, durq.Random } {
     let wrong: Option<str> = .None
     let out: Option<(Answer, u64)> = try {
         match op {
@@ -169,7 +169,7 @@ priv fn ask_queue(mut c: Run, q: durq.Queue, op: Op) -> Option<(Answer, u64)> ne
             .Extend { t, by_ns } => { let p = q.submit_extend(t, by_ns)?; .Some((Answer.Accepted, p.lsn)) },
             .Revive { id, attempts } => { let p = q.submit_revive(id, attempts)?; .Some((Answer.Accepted, p.lsn)) },
             .Drop { id } => { let p = q.submit_drop(id)?; .Some((Answer.Accepted, p.lsn)) },
-            .Sweep => .Some((Answer.Accepted, q.submit_sweep()?)),
+            .Sweep => { q.sync_note(); .Some((Answer.Accepted, q.submit_sweep()?)) },
         }
     } catch {
         durq.QueueFailed {} => .None,
@@ -206,7 +206,7 @@ priv fn check_leases(mut c: Run, tokens: Vec<durq.core.Token>) {
     }
 }
 
-priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { durq.Clock, durq.Random, durq.TimeCtl, durq.DiskCtl } {
+priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { durq.Disk, durq.Clock, durq.Random, durq.TimeCtl, durq.DiskCtl } {
     let r = Rng.of(c.seed, 3, c.id)
     let now = durq.core.Now { mono: c.mono, wall: c.wall, random: r.next() }
     durq.TimeCtl.set(now.mono, now.wall, now.random)

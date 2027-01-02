@@ -1,0 +1,52 @@
+replay: durq sim --replay sim1:2000187:none:501,508,510,513,516-517,519-520,526,528,530,532,534-537,546-547,549-551,554-555,558-559
+broke:  I8, a failed queue changed the disk
+shrunk: 1000 steps to 25 in 119 runs
+
+steps
+  501: enqueue on q1, 39 bytes, due in 5 s, 1 attempts
+  508: commit
+  510: a job is deleted
+  513: enqueue on q1, 14 bytes, due in 3 s, 3 attempts
+  516: commit
+  517: enqueue on q1, 28 bytes, due in 2 s, 2 attempts
+  519: enqueue on q0, 3 bytes, due in 0 s, 1 attempts
+  520: enqueue on q0, 38 bytes, due in 0 s, 1 attempts
+  526: commit
+  528: enqueue on q0, 3 bytes, due in 0 s, 3 attempts, key k3
+  530: enqueue on q0, 12 bytes, due in 0 s, 4 attempts
+  532: commit
+  534: worker 1 leases up to 3 from q0 for 3 s
+  535: worker 2 leases up to 2 from q0 for 4 s
+  536: enqueue on q1, 25 bytes, due in 0 s, 2 attempts
+  537: enqueue on q0, 17 bytes, due in 2 s, 1 attempts
+  546: commit
+  547: the disk will fail: Fault.Append, after 3 more
+  549: a job is deleted
+  550: worker 1 acks
+  551: commit
+  554: worker 2 acks
+  555: commit
+      the queue failed: append file 4: injected: no space
+  558: tick
+  VIOLATION I8: a failed queue changed the disk
+
+disk
+  wal-00000000000000000001.seg: 14 records from 1, 805 bytes, ok
+    1  enqueue job 1 on beta, 39 bytes, run_at 1700000005000000000, max_attempts 1
+    2  drop    job 1
+    3  enqueue job 2 on beta, 14 bytes, run_at 1700000003000000000, max_attempts 3
+    4  enqueue job 3 on beta, 28 bytes, run_at 1700000002000000000, max_attempts 2
+    5  enqueue job 4 on alpha, 3 bytes, run_at 1700000000000000000, max_attempts 1
+    6  enqueue job 5 on alpha, 38 bytes, run_at 1700000000000000000, max_attempts 1
+    7  enqueue job 6 on alpha, 3 bytes, run_at 1700000000000000000, max_attempts 3, key k3
+    8  enqueue job 7 on alpha, 12 bytes, run_at 1700000000000000000, max_attempts 4
+    9  lease   job 4 attempt 1
+    10  lease   job 5 attempt 1
+    11  lease   job 6 attempt 1
+    12  lease   job 7 attempt 1
+    13  enqueue job 8 on beta, 25 bytes, run_at 1700000000000000000, max_attempts 2
+    14  enqueue job 9 on alpha, 17 bytes, run_at 1700000002000000000, max_attempts 1
+  wal-00000000000000000015.seg: 2 records from 15, 106 bytes, stops at byte 83 of 106
+    15  drop    job 9
+    16  ack     job 6 attempt 1
+  durable: every record before 17 was safely written

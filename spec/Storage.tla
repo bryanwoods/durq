@@ -224,9 +224,9 @@ SyncBatch ==
   /\ At("sync") /\ Sync(tail) /\ synced' = next /\ Goto("note")
   /\ UNCHANGED <<todo, tail, next, batch, acked, base, torn, good, got>> /\ Same
 
-\* The note follows the fsync, and is not synced itself. It goes at the end of a small file, which is
-\* emptied first when it is full, so after a power loss it may hold an older note, or none. A write that fails
-\* may spoil the file. That is no reason to stop: the log is durable without it.
+\* The note follows the fsync. It is synced only now and then, and not here: a sync only rules out some of the
+\* older notes that a power loss may leave. It goes at the end of a small file, which is emptied first when it
+\* is full, so a power loss may also leave none. A write that fails may spoil the file. That is no reason to stop: the log is durable without it.
 NoteValue == IF got = None THEN synced ELSE next
 WriteNote ==
   /\ At("note") /\ Goto(IF got = None THEN "idle" ELSE "open") /\ UNCHANGED cut

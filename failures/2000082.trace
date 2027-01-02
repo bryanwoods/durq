@@ -1,0 +1,17 @@
+replay: durq sim --replay sim1:2000082:none:328,330,357,360-361
+broke:  I8, a failed queue changed the disk
+shrunk: 1000 steps to 5 in 74 runs
+
+steps
+  328: enqueue on q0, 25 bytes, due in 0 s, 2 attempts
+  330: the disk will fail: Fault.SyncDir, after 0 more
+  357: compact, and the power goes after 8 disk operations
+      the queue failed: sync_dir /q: injected: I/O error
+  360: tick
+  VIOLATION I8: a failed queue changed the disk
+
+disk
+  wal-00000000000000000001.seg: 1 records from 1, 108 bytes, ok
+    1  enqueue job 1 on alpha, 25 bytes, run_at 1700000000000000000, max_attempts 2
+  wal-00000000000000000002.seg: 0 records from 2, 16 bytes, ok
+  durable: every record before 2 was safely written
