@@ -17,6 +17,8 @@ pub struct Salvaged {
     /// Set if it cannot be told how many jobs a damaged snapshot held.
     pub uncounted: bool,
     /// Jobs kept although a missing record may have finished them.
+    /// Jobs kept without their key, because another that may be finished has it.
+    pub unkeyed: Vec<u64>,
     pub doubtful: Vec<u64>,
     /// The first job number no record shows. Each missing record may have added one from here on.
     pub next: u64,
@@ -45,6 +47,7 @@ priv struct Book {
     priv missing: u64,
     priv unnamed: u64,
     priv uncounted: bool,
+    priv unkeyed: Set<u64>,
     priv lines: Vec<str>,
 }
 
@@ -79,7 +82,7 @@ priv fn take(mut k: Book, move j: durq.core.Job, sure: bool, missing: u64) {
         let name = named(j.queue, j.key)
         let other = k.keys.lookup(name) ?? id
         if sure && other != id { finish(mut k, other) }
-        if sure || other == id { k.keys.insert(move name, id) } else { j.key = "" }
+        if sure || other == id { k.keys.insert(move name, id) } else { j.key = ""; let _ = k.unkeyed.insert(id) }
     }
     let _ = k.known.insert(id)
     k.next_id = std.num.max(k.next_id, add(id, 1))
@@ -342,7 +345,7 @@ pub fn salvage(from: str, to: str, canary: durq.core.Canary) -> Salvaged needs {
     if durq.Disk.list(to)?.len() > 0 { fail durq.IoError { op: "salvage", path: to.clone(), why: "directory is not empty" } }
 
     let k = Book {
-        jobs: Map.new(), done: Map.new(), keys: Map.new(), doubt: Map.new(), known: Set.new(), named: Set.new(), first_id: 1, unsure: false, next_id: 1, unused: 1, missing: 0, unnamed: 0, uncounted: false, lines: [],
+        jobs: Map.new(), done: Map.new(), keys: Map.new(), doubt: Map.new(), known: Set.new(), named: Set.new(), first_id: 1, unsure: false, next_id: 1, unused: 1, missing: 0, unnamed: 0, uncounted: false, unkeyed: Set.new(), lines: [],
     }
     let base: u64 = 1
     let bad: Vec<(u64, Vec<u8>)> = []
@@ -401,6 +404,7 @@ pub fn salvage(from: str, to: str, canary: durq.core.Canary) -> Salvaged needs {
     let ids = k.jobs.keys()
     ids.sort()
     let doubtful = [id for id in ids if k.doubt.contains(id)]
+    let unkeyed = [id for id in ids if k.unkeyed.contains(id)]
     let s = durq.core.State.new()
     for id in ids {
         let .Some(j) = k.jobs.remove(id) else { continue }
@@ -424,7 +428,7 @@ pub fn salvage(from: str, to: str, canary: durq.core.Canary) -> Salvaged needs {
     // The snapshot goes in last. Until it has its name, the segment alone is refused.
     durq.Disk.close(create_segment(to, at, .None)?)
     durq.Disk.close(rewrite(to, "$to/${snapshot_name(at)}", encode_snapshot(s, at))?)
-    Salvaged { lines: std.mem.take(mut k.lines), jobs, lost: if canary is .SalvageSilent { [] } else { move lost }, unnamed: k.unnamed, uncounted: k.uncounted, doubtful, next: k.next_id, records: k.missing }
+    Salvaged { lines: std.mem.take(mut k.lines), jobs, lost: if canary is .SalvageSilent { [] } else { move lost }, unnamed: k.unnamed, uncounted: k.uncounted, unkeyed, doubtful, next: k.next_id, records: k.missing }
 }
 
 /// Gets from record `at` to record `to` with nothing in between but, perhaps, a damaged snapshot.

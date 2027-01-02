@@ -120,6 +120,7 @@ priv fn salvage(from: str, to: str) -> u8 needs { Disk, std.sys.Stdio } fails { 
     for (a, b) in r.lost { say(if a == b { "LOST: job $a" } else { "LOST: jobs $a to $b" })? }
     if r.unnamed > 0 { say("LOST: up to ${r.unnamed} jobs whose numbers are not known")? }
     if r.uncounted { say("LOST: an unknown number of jobs from a damaged snapshot")? }
+    for id in r.unkeyed { say("LOST: the key of job $id. Another job that may be finished has the same one")? }
     for id in r.doubtful { say("IN DOUBT: job $id was kept, but a missing record may have finished it")? }
     if r.lost.len() > 0 || r.unnamed > 0 || r.uncounted || r.doubtful.len() > 0 || r.records > 0 { 3 } else { 0 }
 }

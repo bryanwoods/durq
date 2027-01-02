@@ -638,7 +638,7 @@ priv fn compare_salvaged(mut c: Run, r: durq.log.Salvaged, cut: Option<u64>) nee
                     if reported { wrong = .Some("job ${e.id} was called lost and is there") }
                     if j.queue != e.queue || j.payload != e.payload { wrong = .Some("job ${e.id} was salvaged with the wrong contents") }
                     if j.attempt < e.attempt { wrong = .Some("job ${e.id} was salvaged at attempt ${j.attempt}, but ${e.attempt} was given out") }
-                    if !r.doubtful.contains(e.id) && (j.attempt != e.attempt || j.key != e.key || r.records == 0 && (j.max_attempts != e.max_attempts || j.run_at != e.run_at || (j.phase is .Dead) != (e.fate is .Dead))) {
+                    if !r.doubtful.contains(e.id) && (j.attempt != e.attempt || j.key != e.key && !r.unkeyed.contains(e.id) || r.records == 0 && (j.max_attempts != e.max_attempts || j.run_at != e.run_at || (j.phase is .Dead) != (e.fate is .Dead))) {
                         wrong = .Some("job ${e.id} was salvaged as it never was, without a word: attempt ${j.attempt} of ${j.max_attempts} at ${j.run_at}, not ${e.attempt} of ${e.max_attempts} at ${e.run_at}")
                     }
                 },

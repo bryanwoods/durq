@@ -623,3 +623,16 @@ test "a damaged length that leads to a later record does not take what it skips"
         assert given([(durq.log.segment_name(1), b)])?.contains("missing 4 ")
     }
 }
+
+/// Found by the simulator.
+test "a key that two jobs may have stays with the first, and that is said" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let again = durq.core.Record.Enqueue { id: 2, queue: "a", payload: [], run_at: 200, max_attempts: 2, key: "k" }
+        let b = log(1, [[add(1, "k")], [.Ack { id: 1, attempt: 1 }, again], [.Lease { id: 2, attempt: 1 }]])
+        hurt(mut b, 3, true)?
+        durq.Disk.make_dir("/q")?
+        put_new("/q/${durq.log.segment_name(1)}", b)?
+        let r = durq.log.salvage("/q", "/new", .None)?
+        assert r.jobs == 2 && r.unkeyed == [2] && r.doubtful == [1]
+    }
+}
