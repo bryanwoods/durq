@@ -87,7 +87,7 @@ Lease deadlines use monotonic time and are never logged. A restart ends every le
 | Damage test | Every byte of every file in a small log, damaged one at a time; the newest segment cut short or overwritten to its end, with every version of its note |
 | Linearizability | Concurrent HTTP clients of the real server, which is killed under them |
 | Kill test | The real server on a real disk, killed under load |
-| Power-cut test | The real server in a virtual Linux machine on ext4, with the whole machine killed under load |
+| Power-cut test | The real server in virtual Linux machines on ext4, XFS and btrfs, with the whole machine killed under load |
 | Hostile clients | Malformed, mutated, reset and stalled requests against the real server |
 | Upgrades | Directories written by earlier versions |
 | Mutation testing | Small changes to the core, log and queue code, each of which some check above must notice |

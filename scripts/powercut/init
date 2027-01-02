@@ -4,7 +4,8 @@ B=/bin/busybox
 $B mount -t proc proc /proc; $B mount -t sysfs sys /sys; $B mount -t devtmpfs dev /dev
 for m in $($B cat /modules.order); do $B insmod "$m" 2>/dev/null; done
 $B ifconfig lo 127.0.0.1 up; $B ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
-$B mount -t ext4 /dev/vda /data || { echo "guest: cannot mount the disk"; $B poweroff -f; }
+for w in $($B cat /proc/cmdline); do case $w in durqfs=*) fs=${w#durqfs=} ;; esac; done
+$B mount -t "$fs" /dev/vda /data || { echo "guest: cannot mount the disk"; $B poweroff -f; }
 if [ -d /data/q ] && ! /durq inspect --dir /data/q > /tmp/inspect; then
     echo "guest: inspect found damage: $($B grep PROBLEM /tmp/inspect)"; $B poweroff -f
 fi

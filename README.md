@@ -271,9 +271,11 @@ The same property is checked inside the process: real threads call the queue on 
 | Test | Iterations | Lost acknowledged jobs | Duplicated keyed enqueues |
 |---|---|---|---|
 | `SIGKILL` under concurrent load, macOS | 1,000 | 0 | 0 |
-| Power loss under concurrent load: a Linux VM on ext4, terminated by its host | 150 | 0 | 0 |
+| Power loss under concurrent load: a Linux VM on ext4, terminated by its host | 200 | 0 | 0 |
+| The same on XFS | 50 | 0 | 0 |
+| The same on btrfs | 50 | 0 | 0 |
 
-After each restart the test reconciles every job against what clients were told, and resends unanswered enqueues with their original keys. Terminating the VM discards the guest's page cache. It does not exercise the volatile cache of a physical drive.
+After each restart the test reconciles every job against what clients were told, and resends unanswered enqueues with their original keys. Terminating the VM discards the guest's page cache. It does not exercise the volatile cache of a physical drive. A server built without fsync fails this test on all three filesystems.
 
 ### Other checks
 
@@ -289,7 +291,7 @@ After each restart the test reconciles every job against what clients were told,
 ### What was not tested
 
 - Power loss on physical hardware.
-- Filesystems other than APFS and, under power loss, ext4.
+- Filesystems other than APFS, ext4, XFS and btrfs. On APFS, processes were killed but the power was not cut.
 - Long-running production load. The longest continuous run is 90 seconds.
 
 [DESIGN.md](DESIGN.md) lists the invariants and the methodology, including how we checked that the simulator detects known faults.

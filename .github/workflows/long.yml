@@ -59,7 +59,7 @@ jobs:
   weekly:
     if: github.event.schedule == '17 3 * * 0' || inputs.weekly
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -69,7 +69,9 @@ jobs:
           - name: broken servers
             run: python3 scripts/linear_broken.py
           - name: power cuts
-            run: scripts/powercut.sh 60 2
+            run: scripts/powercut.sh 150 3
+          - name: soak
+            run: python3 scripts/soak.py ./durq 14400
           - name: kills
             run: scripts/kill9.sh 2000 4
           - { name: mutants 0, run: python3 scripts/mutate.py --shard 0/4 --jobs 3 }

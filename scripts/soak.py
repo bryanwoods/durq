@@ -1,4 +1,4 @@
-"""Steady load for a while; memory and disk use must level off. Usage: soak.py PATH_TO_DURQ [SECONDS]"""
+"""Steady load for a while; memory, disk use and open files must level off. Usage: soak.py PATH_TO_DURQ [SECONDS]"""
 import http.client, json, os, random, re, subprocess, sys, tempfile, threading, time
 
 seconds = int(sys.argv[2]) if len(sys.argv) > 2 else 60
@@ -53,17 +53,32 @@ def guarded(k):
 
 threads = [threading.Thread(target=guarded, args=(k,)) for k in range(16)]
 [t.start() for t in threads]
-memory, disk, done = [], [], []
+memory, disk, done, files = [], [], [], []
+
+
+def open_files():
+    """Connections come and go, so only files in the queue's directory count."""
+    try:
+        links = [os.readlink(f"/proc/{server.pid}/fd/{n}") for n in os.listdir(f"/proc/{server.pid}/fd")]
+    except FileNotFoundError:
+        links = subprocess.run(["lsof", "-p", str(server.pid)], capture_output=True, text=True).stdout.split("\n")
+    return sum(os.path.basename(home.name) in l for l in links)
+
+
 for _ in range(10):
     time.sleep(seconds / 10)
     done.append(sum(requests))
     memory.append(int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(server.pid)])) // 1024)
+    files.append(open_files())
     disk.append(sum(os.path.getsize(f"{home.name}/q/{f}") for f in os.listdir(home.name + "/q") if os.path.exists(f"{home.name}/q/{f}")) // 1000)
 [t.join() for t in threads]
 server.terminate()
 assert server.wait(20) == 0 and not failures, (failures, open(errors.name).read())
-print(f"soak: {sum(requests)} requests in {seconds} s; memory MB {memory}; disk KB {disk}")
+print(f"soak: {sum(requests)} requests in {seconds} s; memory MB {memory}; disk KB {disk}; open files {files}")
 rates = [b - a for a, b in zip([0] + done, done)]
 print(f"requests in each tenth: {rates}")
 assert min(rates) > max(rates) / 20, "the server stalled"
-assert max(memory[5:]) <= 1.5 * max(memory[1:5]) + 10, "memory keeps growing"
+# A short run is still warming up.
+slack = 1.1 if seconds >= 3600 else 1.5
+assert max(memory[5:]) <= slack * max(memory[1:5]) + 10, "memory keeps growing"
+assert max(files) <= 12, "files are left open"

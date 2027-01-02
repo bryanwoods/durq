@@ -34,8 +34,10 @@ jobs:
               blood build durq.main --tsan -o durq-tsan
               python3 scripts/hammer.py ./durq-tsan
               blood test durq.sim.threads_tests --tsan
-          - name: specs
-            run: python3 spec/check.py
+          - name: storage specs
+            run: python3 spec/check.py --only storage
+          - name: other specs
+            run: python3 spec/check.py --only 'group ?commit|leases|space'
           - name: traces
             run: |
               python3 spec/trace.py ./durq --seeds "${GITHUB_RUN_NUMBER}000:96" --steps 500
