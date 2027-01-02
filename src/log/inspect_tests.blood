@@ -112,6 +112,23 @@ test "inspect tells damage from an unfinished write" {
     }
 }
 
+test "inspect reports a log that ends before its note" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        let one = durq.log.segment_name(1)
+        write(one, segment(1, [[ack(1)], [ack(2)]]))?
+        for (known, bad) in [(1u64, false), (2, false), (3, false), (4, true)] {
+            let n = durq.log.Note.start("/q", known, 4096)
+            n.stop()
+            let r = look()?
+            assert r.lines[1] == "${durq.log.NOTE}: every record before $known was safely written"
+            assert (r.problems.len() == 1) == bad
+        }
+        durq.Disk.remove("/q/$one")?
+        assert look()?.problems == ["records 1 to 3 were safely written and are missing from the end of the log"]
+    }
+}
+
 test "inspect judges headers and snapshots" {
     provide { durq.SimDisk(), durq.SimTime() } {
         durq.Disk.make_dir("/q")?

@@ -78,6 +78,8 @@ pub shareable service DiskCtl {
     fn events() -> Vec<str>;
     /// Flips one byte of a file at rest, at offset `at`.
     fn rot(path: str, at: u64);
+    /// Ends the file at `at`, with `junk` after it: damage, or a file cut short.
+    fn chop(path: str, at: u64, junk: [u8]);
 }
 
 priv fn image_new() -> std.sync.Shared<std.sync.Mutex<SimImage>> {
@@ -430,6 +432,15 @@ pub layer SimDisk(): Disk, DiskCtl {
     fn record() { std.sync.Shared.with_mutex(disk) { mut d => d.recording = true } }
     fn say(line: str) { std.sync.Shared.with_mutex(disk) { mut d => tell(mut d, line) } }
     fn events() -> Vec<str> { std.sync.Shared.with_mutex(disk) { mut d => d.events.clone() } }
+    fn chop(path: str, at: u64, junk: [u8]) {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            if d.live.lookup(path) is .Some(i) && at <= d.inodes[i].durable.len() {
+                d.inodes[i].durable.truncate(at)
+                d.inodes[i].durable.push_bytes(junk)
+                d.inodes[i].live = d.inodes[i].durable.clone()
+            }
+        }
+    }
     fn rot(path: str, at: u64) {
         std.sync.Shared.with_mutex(disk) { mut d =>
             if d.live.lookup(path) is .Some(i) && at < d.inodes[i].durable.len() {

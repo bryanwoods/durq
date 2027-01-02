@@ -66,6 +66,9 @@ pub fn inspect(dir: str, list_records: bool) -> Report needs { durq.Disk } fails
         out.records += n
         expect = first + n
     }
+    let (known, ends) = (read_note(dir), std.num.max(expect, 1))
+    if known > 0 { out.lines.push("$NOTE: every record before $known was safely written") }
+    if ends < known { out.problems.push("records $ends to ${known - 1} were safely written and are missing from the end of the log") }
     out
 }
 

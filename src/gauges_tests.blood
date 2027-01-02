@@ -98,25 +98,42 @@ test "the room a queue asks for is the sum the design gives" {
     provide { durq.SimDisk(), durq.SimTime() } {
         let q = durq.Queue.open("/q", durq.Config { segment_bytes: 300, compact_min_bytes: 100000, reserve_bytes: 1000 })?
         defer q.abandon()
-        // Nothing here: 500 bytes of log less its 16 byte header, a tail of 300, four markers of 25 bytes.
+        // Nothing here: 500 bytes of log less its 16 byte header, a tail of 300, four markers of 25 bytes, the note.
         assert durq.log.MARK == 25 && durq.log.SEGMENT_HEAD == 16
-        assert q.space_needed() == 484 + 300 + 100 + 1000
+        assert q.space_needed() == 484 + 300 + 100 + 250 + 1000
         for _ in 0..2u64 { assert !full(q, 100)? }
         // Two jobs of 165 bytes, each in a segment of its own. No snapshot yet, so the next one counts twice.
         let g = q.gauges()
         assert g.live_bytes == 330 && g.wal_bytes == on_disk()?.0 && g.wal_bytes < 830
-        assert q.space_needed() == (830 - g.wal_bytes) + 330 + 330 + 165 + 330 + 100 + 1000
+        assert q.space_needed() == (830 - g.wal_bytes) + 330 + 330 + 165 + 330 + 100 + 250 + 1000
         q.compact()?
         // The snapshot there now counts for what it takes, and the log is a bare header.
         let snap = on_disk()?.1
         assert snap > 0 && snap < 330
-        assert q.space_needed() == (830 - 16) + 330 + (330 - snap) + 165 + 330 + 100 + 1000
+        assert q.space_needed() == (830 - 16) + 330 + (330 - snap) + 165 + 330 + 100 + 250 + 1000
         for l in q.lease("q", 2, 1000000000)? { q.ack(l.token)? }
         // With the jobs gone the old snapshot still has to be copied, but is never more than the tail.
         let g = q.gauges()
         assert g.live_bytes == 0 && g.wal_bytes < 500
         let (tail, seg) = (g.wal_bytes, std.num.max(g.wal_bytes, 300))
-        assert q.space_needed() == (500 - tail) + std.num.max(seg, snap) + 100 + 1000
+        assert q.space_needed() == (500 - tail) + std.num.max(seg, snap) + 100 + 250 + 1000
+    }
+}
+
+test "a job is taken if it leaves exactly the room needed, and not with a byte less" {
+    for spare in [0u64, 1] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            let q = durq.Queue.open("/q", durq.Config { segment_bytes: 300, compact_min_bytes: 100000, reserve_bytes: 1000 })?
+            defer q.abandon()
+            // The job counts as 129 bytes: in the log, twice as a snapshot, half again for one batch, and
+            // four times with a marker each for what is being written.
+            let room = (500 + 129 - 16) + 2 * 129 + 64 + 300 + 4 * (129 + 25) + 250 + 1000
+            durq.DiskCtl.resize(std.u64.MAX)
+            let used = std.u64.MAX - durq.Disk.free("/q")?
+            durq.DiskCtl.resize(used + room - spare)
+            q.refresh_free()
+            assert full(q, 0)? == (spare == 1)
+        }
     }
 }
 
@@ -152,11 +169,12 @@ test "files are closed once they are no longer written" {
             for _ in 0..5u64 { assert !full(q, 50)? }
             q.compact()?
             assert !full(q, 50)?
-            assert durq.DiskCtl.handles() == 1
+            // The newest segment and the note.
+            assert durq.DiskCtl.handles() == 2
         }
         assert durq.DiskCtl.handles() == 0
         let q = durq.Queue.open("/q", durq.Config {})?
-        assert durq.DiskCtl.handles() == 1
+        assert durq.DiskCtl.handles() == 2
         q.close()?
         assert durq.DiskCtl.handles() == 0
     }

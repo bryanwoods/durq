@@ -59,6 +59,8 @@ pub struct Gauges {
     pub free_bytes: u64,
     pub records: u64,
     pub refused_full: u64,
+    /// Whether the note of how far the log is durable is being kept. See `src/log/note.blood`.
+    pub note_ok: bool,
     pub compactions: u64,
     pub commits: u64,
     pub commit_ns: u64,
@@ -95,6 +97,7 @@ pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { Io
     errdefer Disk.close(lock)
     let r = durq.log.recover(dir, cfg.canary)?
     let durq.log.Recovered { state, next_lsn, tail, tail_len, wal_bytes, snap_bytes } = move r
+    let note = durq.log.Note.start(dir, next_lsn, durq.log.note_limit(cfg.reserve_bytes))
     Queue {
         mem: std.sync.Mutex.new(Mem {
             m: durq.core.Machine { state, canary: cfg.canary }, batch: [], batch_records: 0, snap_bytes,
@@ -102,11 +105,13 @@ pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { Io
             free: Disk.free(dir) ?? std.u64.MAX, tail_len,
             g: Gauges {
                 jobs: 0, live_bytes: 0, wal_bytes, free_bytes: 0, records: 0, refused_full: 0, compactions: 0,
+                note_ok: note.works(),
                 commits: 0, commit_ns: 0, commit_buckets: [0; 10],
             },
         }),
         io: std.sync.Mutex.new(durq.log.Writer {
             dir: dir.clone(), lock, tail, tail_len, wal_bytes, snap_bytes, segment_bytes: cfg.segment_bytes, canary: cfg.canary,
+            note,
         }),
         cfg,
     }
@@ -167,6 +172,7 @@ priv fn needed(s: Mem, cfg: Config, more: u64) -> u64 {
         // Recovery copies the last segment, then perhaps the snapshot: the next one or the one there.
         + std.num.max(std.num.max(s.tail_len, std.num.min(cfg.segment_bytes, log)), std.num.max(live, s.snap_bytes))
         + 4 * (s.batch.len() + more + durq.log.MARK)
+        + durq.log.note_limit(cfg.reserve_bytes)
         + cfg.reserve_bytes
 }
 
@@ -321,14 +327,14 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
     }
     let .Some(job) = move work else { fail QueueFailed {} }
     try {
-        if job.bytes.len() > 0 { w.write(job.bytes, job.first)? }
+        if job.bytes.len() > 0 { w.write(job.bytes, job.first, job.next)? }
         q.mem.with { mut s => s.durable = job.next }
         if job.snapshot is .Some(snap) && w.tail_len > durq.log.SEGMENT_HEAD {
             w.compact(snap, job.next)?
             q.mem.with { mut s => s.g.compactions += 1 }
         }
         let free = Disk.free(w.dir) ?? std.u64.MAX
-        q.mem.with { mut s => s.free = free; s.tail_len = w.tail_len; s.snap_bytes = w.snap_bytes; s.g.wal_bytes = w.wal_bytes }
+        q.mem.with { mut s => s.free = free; s.tail_len = w.tail_len; s.snap_bytes = w.snap_bytes; s.g.wal_bytes = w.wal_bytes; s.g.note_ok = w.note.works() }
     } catch {
         e => {
             q.mem.with { mut s => s.failed = .Some("$e") }
@@ -545,6 +551,7 @@ pub fn Queue.dead(q: Queue, queue: str, after: u64, limit: u64) -> Vec<durq.core
 /// Commits what is staged and releases the directory. The files are closed even when that fails.
 pub fn Queue.close(move q: Queue) needs { Disk } fails { QueueFailed } {
     let last: Result<(), QueueFailed> = try q.commit()
+    q.io.with { mut w => w.note.sync() }
     q.abandon()
     if last is .Err(e) { fail e }
 }
@@ -555,6 +562,7 @@ pub fn Queue.abandon(move q: Queue) needs { Disk } {
     let Mem { waiters, .. } = std.sync.Mutex.into_inner(move mem)
     Vec.drain_with(move waiters) { move x => let Waiter { lsn: _, flag } = move x; drop_flag(move flag) }
     let w = std.sync.Mutex.into_inner(move io)
+    w.note.stop()
     Disk.close(w.tail)
     Disk.close(w.lock)
 }

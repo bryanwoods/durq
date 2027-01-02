@@ -212,7 +212,9 @@ Exclusivity applies to the queue's own state. A worker that is paused past its d
 
 **Fail-stop.** After any failed write or fsync, durq stops acknowledging requests and exits. It never retries an fsync. On restart it recovers from the log.
 
-**Corruption is detected, with one exception.** Records carry CRC-32C checksums. If a record that was acknowledged has been damaged, durq refuses to open the log rather than continue without it. The exception is damage that reaches the end of the newest log segment. An intact batch after the damage shows that it is not a write torn by a crash; when there is none, because garbage or truncation runs to the end of the file, the two look the same and everything from the damage on is discarded. That can be any number of acknowledged batches in that segment, not only the last. [DESIGN.md](DESIGN.md#files) explains why.
+**Corruption is detected, with one exception.** Records carry CRC-32C checksums. If a record that was acknowledged has been damaged, durq refuses to open the log rather than continue without it. Damage in the middle of the log is recognized by the intact batch after it. Damage or truncation that runs to the end of the newest segment looks like a write torn by a crash, so durq also keeps a note, in the file `durable`, of how far the log was known to be durable. A log that ends before its note is refused.
+
+The exception is what the note does not cover. It is written after every commit but fsynced only when the queue opens or closes and when a segment is finished, which keeps it out of the way of commits. After the process is killed, the note covers every acknowledged operation. After a power loss it may be older, or unreadable. Damage that then reaches the end of the newest segment is undetected if the log still reaches the note, and every batch after the note, back to the start of that segment at most, can be discarded silently. The same holds if the note could not be written (`durq_note_ok` is 0), if someone deleted it, or if an older version of durq wrote the newest batches. [DESIGN.md](DESIGN.md#files) has the details.
 
 ### What does not hold
 
@@ -246,7 +248,7 @@ A run is a pure function of its seed, so a failure can be replayed exactly and r
 
 Four TLA+ specifications, checked with TLC, describe group commit, the log with its snapshots and compaction, leases and keys, and the disk space kept free. A process crash or a power loss may come between any two disk calls, any call may fail, and a failed fsync may discard what it was asked to write. The properties include liveness: every caller is answered, recovery finishes, and every job ends. [spec/README.md](spec/README.md) describes them.
 
-Each specification is also checked with known bugs put back, 33 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
+Each specification is also checked with known bugs put back, 35 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
 
 The specifications are tied to the code by traces. The simulator records every disk call, answer and recovered state, and TLC checks that the specifications allow each one. This shows agreement on the runs that were traced, not in general.
 
@@ -274,10 +276,10 @@ After each restart the test reconciles every job against what clients were told,
 ### Other checks
 
 - **Lease protocol:** exhaustive exploration of 2 workers, 2 jobs and 2 attempts. All 205 reachable states are safe, and the implementation agrees with the model on all 893 transitions.
-- **Corruption:** every byte of a small log is damaged in turn. Each case is refused, harmless, or within the exception described above.
+- **Corruption:** every byte of a small log is damaged in turn. Each case is refused or harmless. The newest segment is also cut short, or overwritten from some byte to its end, and must be refused exactly when its note covers what was lost.
 - **Arbitrary bytes:** records, snapshots and whole directories are altered at random, usually with their checksums made right again. Recovery must refuse them or produce a queue that works and is the same when opened twice.
 - **HTTP:** random requests go to two servers, plainly to one and chunked, split or pipelined to the other. Answers and state must match, and a refused request must change nothing.
-- **Upgrades:** directories written by three earlier versions open with the same jobs, attempts, keys and counts.
+- **Upgrades:** directories written by three earlier versions open with the same jobs, attempts, keys and counts, also with a note left behind by a newer version.
 - **Mutation testing:** the core, log and queue code is changed in one small way at a time, and some test must notice. Mutants that change nothing observable are listed, with reasons, in `scripts/mutants.txt`.
 - **Concurrency and memory safety:** no reports from ThreadSanitizer under 32 concurrent clients, or from AddressSanitizer under malformed and truncated requests.
 

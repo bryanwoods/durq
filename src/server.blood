@@ -191,6 +191,7 @@ priv fn number_in(query: [u8], name: str) -> u64 {
 priv fn metrics(q: Queue) -> str {
     let g = q.gauges()
     let out = ""
+    let noting: u64 = if g.note_ok { 1 } else { 0 }
     let up: u64 = if q.failure() is .Some(_) { 0 } else { 1 }
     for m in [
         ("durq_up", "gauge", "1 unless the disk has failed", up),
@@ -198,6 +199,7 @@ priv fn metrics(q: Queue) -> str {
         ("durq_live_bytes", "gauge", "approximate size of those jobs", g.live_bytes),
         ("durq_wal_bytes", "gauge", "size of the log", g.wal_bytes),
         ("durq_disk_free_bytes", "gauge", "free space on the log's disk", g.free_bytes),
+        ("durq_note_ok", "gauge", "1 unless the note that shows damage at the end of the log cannot be written", noting),
         ("durq_records_total", "counter", "log records written", g.records),
         ("durq_refused_full_total", "counter", "new jobs refused for lack of room", g.refused_full),
         ("durq_compactions_total", "counter", "snapshots written", g.compactions),

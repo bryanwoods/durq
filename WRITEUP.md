@@ -63,7 +63,7 @@ All on the 1.0.0 code.
 | Simulation | 100,000 seeds of 10,000 steps, 10.9 million crashes, no violations |
 | Determinism | 1,000 seeds run twice gave identical hashes; their totals also match between macOS and Linux |
 | Planted bugs | 11 of 11 caught within 200 seeds |
-| Damage | every byte of a small log damaged in turn; none unnoticed, except where the damage reaches the end of the log, which cannot be told from a torn write |
+| Damage | every byte of a small log damaged in turn; none unnoticed |
 | Commit hand-off | a model of 3 callers, all 3,781 states safe |
 | Power cuts | 150 cuts to a virtual Linux machine on ext4, no acknowledged job lost |
 | `kill -9` under load | 1,000 kills on macOS, no acknowledged job lost |

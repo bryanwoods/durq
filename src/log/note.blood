@@ -1,0 +1,78 @@
+/// A note beside the log of how far the log is known to be durable. Damage that runs to the end of the
+/// log looks just like an unfinished write, and recovery would trim acknowledged records with it. The
+/// note tells them apart: a log that ends before it has lost something.
+///
+/// It is written after a batch's fsync and is not synced itself, so a power loss can leave an older note
+/// or none. Every version of it was true when written and stays true, because records never leave the log
+/// uncounted, so an old one only notices less. It holds small frames, each with its own checksum. The last good
+/// one counts, so a torn write costs only the newest.
+namespace durq.log
+
+pub const NOTE: str = "durable"
+pub const T_NOTE: u8 = 32
+const NOTE_FRAME: u64 = 17
+
+pub struct Note {
+    /// `.None` once writing it has failed. The queue does not need it, and what is there stays true.
+    priv file: Option<durq.FileId>,
+    priv len: u64,
+    /// The file is emptied rather than grow past this.
+    priv limit: u64,
+}
+
+/// How long the note may get, for a queue that keeps `reserve` bytes free besides.
+pub fn note_limit(reserve: u64) -> u64 { std.num.clamp(reserve / 4, 2 * NOTE_FRAME, 4096) }
+
+/// Every record before this is known to have been durable. 0 when there is no note to go by.
+pub fn noted(b: [u8]) -> u64 {
+    let (at, lsn): (u64, u64) = (0, 0)
+    loop {
+        let next: Result<Frame, Torn> = try frame_at(b, at)
+        let .Ok(f) = next else { return lsn }
+        if f.kind != T_NOTE || f.end - at != NOTE_FRAME { return lsn }
+        lsn = std.bytes.load_u64_le(b, f.body)
+        at = f.end
+    }
+}
+
+/// Unreadable is as good as missing.
+pub fn read_note(dir: str) -> u64 needs { durq.Disk } { noted(durq.Disk.read_all("$dir/$NOTE") ?? []) }
+
+/// Starts the note afresh for a log that is durable up to `lsn`.
+pub fn Note.start(dir: str, lsn: u64, limit: u64) -> Note needs { durq.Disk } {
+    let file: Option<durq.FileId> = try durq.Disk.open_append("$dir/$NOTE")
+    // Full, so that the first write empties it of whatever a crash left.
+    let n = Note { file, len: limit, limit }
+    n.write(lsn)
+    // Once per start, so that the file and its name are there from now on.
+    n.sync()
+    if n.works() { try { durq.Disk.sync_dir(dir)? } catch { _ => n.stop() } }
+    n
+}
+
+/// Notes that every record before `lsn` is durable. Nothing depends on this working.
+pub fn Note.write(mut n: Note, lsn: u64) needs { durq.Disk } {
+    let .Some(f) = n.file else { return }
+    let out: Vec<u8> = []
+    let at = begin(mut out, T_NOTE)
+    out.push_u64_le(lsn)
+    seal(mut out, at)
+    try {
+        if n.len + NOTE_FRAME > n.limit { durq.Disk.truncate(f, 0)?; n.len = 0 }
+        durq.Disk.append(f, out)?
+        n.len += NOTE_FRAME
+    } catch { _ => n.stop() }
+}
+
+/// Makes the note durable. Done where it costs next to nothing: when a segment is finished, and on closing.
+pub fn Note.sync(mut n: Note) needs { durq.Disk } {
+    let .Some(f) = n.file else { return }
+    try { durq.Disk.sync(f)? } catch { _ => n.stop() }
+}
+
+pub fn Note.stop(mut n: Note) needs { durq.Disk } {
+    if n.file is .Some(f) { durq.Disk.close(f) }
+    n.file = .None
+}
+
+pub fn Note.works(n: Note) -> bool { n.file is .Some(_) }

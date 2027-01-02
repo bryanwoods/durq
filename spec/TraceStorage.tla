@@ -51,8 +51,14 @@ Power ==
        /\ DOMAIN n = DOMAIN E.disk
        /\ \A x \in DOMAIN n : E.disk[x] \in Torn(files[n[x]])
        /\ PowerLossTo(keep, [f \in Range(n) |-> E.disk[CHOOSE x \in DOMAIN n : n[x] = f]])
-  /\ Forget
+  /\ Forget /\ NoteLost /\ note' = E.note
 Killed == E.e = "kill" /\ i' = i + 1 /\ Kill
+\* The note is written and synced between the steps of the log. A write that failed left it as it was, or
+\* empty, and ended the notes of that run.
+Noting ==
+  /\ E.e = "note" /\ i' = i + 1 /\ WriteNote /\ note' = E.lsn
+\* When the queue opens it makes the note's name durable. Nothing else is waiting for that.
+NoteDir == E.e = "sync_dir" /\ At("open") /\ dirops = <<>> /\ i' = i + 1 /\ UNCHANGED vars
 Told == E.e = "told" /\ i' = i + 1 /\ AnswerTo(E.lsn)
 Open2 == E.e = "opened" /\ i' = i + 1 /\ Opened /\ next = E.next
 
@@ -68,9 +74,10 @@ Silent ==
   /\ \/ /\ E.e \in {"create", "append"} /\ At("idle")
         /\ \/ \E roll \in {r \in {TRUE, FALSE} : r => Len(files[tail].cache) > 1} : Begin(Ahead(i, 6), roll)
            \/ E.e = "create" /\ BeginCompact
+     \/ E.e # "note" /\ WriteNote /\ note' \in {note, 0}
      \/ Call = "none" /\ pc \in {"down", "read", "stale"} /\ E.e \notin {"power", "kill"} /\ Step
 
 TraceInit == Init /\ k \in DOMAIN Traces /\ i = 1
-TraceNext == i <= Len(Trace) /\ UNCHANGED k /\ (DiskCall \/ Power \/ Killed \/ Told \/ Open2 \/ Silent) /\ PrintT(<<"AT", k, i'>>)
+TraceNext == i <= Len(Trace) /\ UNCHANGED k /\ (DiskCall \/ Noting \/ NoteDir \/ Power \/ Killed \/ Told \/ Open2 \/ Silent) /\ PrintT(<<"AT", k, i'>>)
 TraceSpec == TraceInit /\ [][TraceNext]_tvars
 =============================================================================

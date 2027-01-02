@@ -37,6 +37,11 @@ priv fn opens() -> Result<u64, durq.log.Corrupt> needs { durq.Disk } fails { dur
     }
 }
 
+/// The file a refusal names, if opening is refused.
+priv fn blamed() -> str needs { durq.Disk } fails { durq.IoError, durq.QueueFailed } {
+    match opens()? { .Err(e) => e.file, .Ok(_) => "" }
+}
+
 test "a clean log reopens with every job" {
     provide { durq.SimDisk(), durq.SimTime() } {
         fill()?
@@ -71,73 +76,288 @@ test "damage in a finished segment refuses to open" {
     }
 }
 
-/// Every byte of every file, one at a time. Opening must refuse, or give exactly the right state, except
-/// that damage to the very last batch may pass for an unfinished write.
+/// Every byte of every file, one at a time. Opening must refuse, or give exactly the right state. Without
+/// the note, damage to the very last batch may pass for an unfinished write, and nothing else may.
 test "no single damaged byte ever goes unnoticed" {
+    for noted in [true, false] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            fill()?
+            let whole = more()?
+            durq.DiskCtl.restart()
+            if !noted { durq.Disk.remove("/q/$NOTE")? }
+            let (refused, same, torn): (u64, u64, u64) = (0, 0, 0)
+            let newest = segments()?
+            let tail = durq.log.segment_name(newest[newest.len() - 1])
+            for name in durq.Disk.list("/q")? {
+                let bytes = durq.Disk.read_all("/q/$name")?
+                let last = durq.log.last_batch(bytes, 0) ?? 0
+                for at in 0..bytes.len() {
+                    let before = durq.DiskCtl.save()
+                    durq.DiskCtl.rot("/q/$name", at)
+                    let got: Option<bool> = try {
+                        let r = durq.Queue.open("/q", small())?
+                        defer r.abandon()
+                        .Some(r.image() == whole)
+                    } catch { durq.log.Corrupt { .. } => .None, _ => ? }
+                    match got {
+                        .None => refused += 1,
+                        .Some(true) => same += 1,
+                        .Some(false) => {
+                            if noted || name != tail || at < last { std.test.fail_msg("byte $at of $name was damaged and nobody noticed") }
+                            torn += 1
+                        },
+                    }
+                    durq.DiskCtl.restore(move before)
+                    durq.DiskCtl.restart()
+                }
+            }
+            assert refused > 400 && (same > 0) == noted && (torn > 0) == !noted
+        }
+    }
+}
+
+/// Starting the note syncs the directory too, but may fail. Recovery's own changes must be durable without it.
+test "recovery makes its changes durable by itself" {
     provide { durq.SimDisk(), durq.SimTime() } {
         fill()?
-        let whole = more()?
-        durq.DiskCtl.restart()
-        let (refused, same, torn): (u64, u64, u64) = (0, 0, 0)
-        let newest = segments()?
-        let tail = durq.log.segment_name(newest[newest.len() - 1])
-        for name in durq.Disk.list("/q")? {
-            let bytes = durq.Disk.read_all("/q/$name")?
-            let last = durq.log.last_batch(bytes, 0) ?? 0
-            for at in 0..bytes.len() {
+        // First a snapshot with old files left beside it, then a log with none.
+        {
+            let q = durq.Queue.open("/q", small())?
+            defer q.abandon()
+            durq.DiskCtl.cut_after(11, false)
+            assert (try q.compact()) is .Err(_)
+        }
+        durq.DiskCtl.crash(1)
+        for stale in [true, false] {
+            assert (segments()?.len() > 1) == stale
+            let syncs: u64 = 0
+            // Fails each directory sync in turn. The one after which the queue still opens is the note's.
+            loop {
                 let before = durq.DiskCtl.save()
-                durq.DiskCtl.rot("/q/$name", at)
-                let got: Option<bool> = try {
-                    let r = durq.Queue.open("/q", small())?
-                    defer r.abandon()
-                    .Some(r.image() == whole)
-                } catch { durq.log.Corrupt { .. } => .None, _ => ? }
-                match got {
-                    .None => refused += 1,
-                    .Some(true) => same += 1,
-                    .Some(false) => {
-                        if name != tail || at < last { std.test.fail_msg("byte $at of $name was damaged and nobody noticed") }
-                        torn += 1
-                    },
+                durq.DiskCtl.arm(.SyncDirDropsData, syncs)
+                let opened: bool = try {
+                    let q = durq.Queue.open("/q", small())?
+                    defer q.abandon()
+                    assert !durq.DiskCtl.disarm() && !q.gauges().note_ok
+                    let _ = q.enqueue("a", [], durq.EnqueueOpts {})?
+                    true
+                } catch { durq.IoError { .. } => false, _ => ? }
+                if opened { durq.DiskCtl.restore(move before); durq.DiskCtl.restart(); break }
+                durq.DiskCtl.restore(move before)
+                durq.DiskCtl.restart()
+                syncs += 1
+            }
+            assert syncs == (if stale { 3u64 } else { 1 })
+            for seed in 0..32u64 {
+                let before = durq.DiskCtl.save()
+                durq.DiskCtl.arm(.SyncDir, syncs)
+                {
+                    let q = durq.Queue.open("/q", small())?
+                    defer q.abandon()
+                    assert !durq.DiskCtl.disarm()
+                    let _ = q.enqueue("a", [], durq.EnqueueOpts {})?
                 }
+                durq.DiskCtl.crash(seed)
+                assert segments()?.len() == 1
+                assert opens()? == .Ok(9)
+                durq.DiskCtl.restore(move before)
+                durq.DiskCtl.restart()
+            }
+            assert opens()? == .Ok(8)
+            durq.DiskCtl.restart()
+        }
+    }
+}
+
+/// Four acknowledged jobs, a batch each, in one segment. Answers the segment's bytes.
+priv fn four() -> Vec<u8> needs { durq.Disk, durq.DiskCtl, durq.Clock } fails { durq.IoError, durq.log.Corrupt, durq.core.Reject, durq.QueueFailed } {
+    {
+        let q = durq.Queue.open("/q", durq.Config {})?
+        defer q.abandon()
+        for i in 0..4u64 { let _ = q.enqueue("a", [i.to_u8()], durq.EnqueueOpts {})? }
+    }
+    durq.DiskCtl.restart()
+    durq.Disk.read_all("/q/${durq.log.segment_name(1)}")?
+}
+
+/// Damage is noticed by the good batch after it. Where it runs from some point to the end of the newest
+/// segment there is none, and a file cut short between two batches shows nothing at all. Only the note
+/// tells, and only as far as it goes: this is exactly what stays undetected.
+test "damage that reaches the end of the log is refused if the note covers what it took" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let b = four()?
+        let path = "/q/${durq.log.segment_name(1)}"
+        let note = durq.Disk.read_all("/q/$NOTE")?
+        assert durq.log.noted(note) == 5
+        let batch = (b.len() - durq.log.SEGMENT_HEAD) / 4
+        for covered in 0..=4u64 {
+            // One frame from when the queue was opened, then one for each batch. None at all is a note lost.
+            let old = note[0..note.len() / 5 * covered].to_vec()
+            for kept in 0..=4u64 {
+                let end = durq.log.SEGMENT_HEAD + kept * batch
+                for garbage in [false, true] {
+                    let before = durq.DiskCtl.save()
+                    let bytes = b[0..end].to_vec()
+                    if garbage { while bytes.len() < b.len() { bytes.push(165) } }
+                    replace("/q/$NOTE", old)?
+                    replace(path, bytes)?
+                    for _ in 0..2u64 { assert opens()? is .Ok(_) == (kept + 1 >= covered) }
+                    durq.DiskCtl.restore(move before)
+                    durq.DiskCtl.restart()
+                }
+            }
+        }
+        {
+            let before = durq.DiskCtl.save()
+            replace(path, b[0..b.len() - 1].to_vec())?
+            assert blamed()? == durq.log.segment_name(1)
+            durq.DiskCtl.restore(move before)
+            durq.DiskCtl.restart()
+        }
+        // One good batch after the damage is enough, whatever the note says.
+        durq.Disk.remove("/q/$NOTE")?
+        durq.DiskCtl.rot(path, durq.log.SEGMENT_HEAD + 2 * batch + 30)
+        assert opens()? is .Err(_)
+    }
+}
+
+const NOTE: str = durq.log.NOTE
+
+test "a log that lost its newest segment, or everything, is refused" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        fill()?
+        durq.DiskCtl.restart()
+        let all = segments()?
+        durq.Disk.remove("/q/${durq.log.segment_name(all[all.len() - 1])}")?
+        assert opens()? is .Err(_)
+        for l in segments()? { durq.Disk.remove("/q/${durq.log.segment_name(l)}")? }
+        assert opens()? is .Err(_)
+        assert blamed()? == NOTE
+        // Deleting the note says that the loss is accepted.
+        durq.Disk.remove("/q/$NOTE")?
+        assert opens()? == .Ok(0)
+    }
+}
+
+/// An older durq neither reads nor writes the note, so after it has run the note is behind. It may also be
+/// any garbage. The log still opens, and the note is good again afterwards.
+test "a stale, torn or unreadable note refuses nothing" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let _ = four()?
+        let note = durq.Disk.read_all("/q/$NOTE")?
+        let (noise, zeros) = ([165u8 for _ in 0..5000u64], [0u8 for _ in 0..30u64])
+        for len in 0..=note.len() {
+            for tail in [note[0..0], noise[0..7], noise[0..noise.len()], zeros[0..30]] {
+                let before = durq.DiskCtl.save()
+                let bytes = note[0..len].to_vec()
+                bytes.push_bytes(tail)
+                replace("/q/$NOTE", bytes)?
+                assert opens()? == .Ok(4)
+                assert durq.log.read_note("/q") == 5
                 durq.DiskCtl.restore(move before)
                 durq.DiskCtl.restart()
             }
         }
-        assert refused > 400 && torn > 0
     }
 }
 
-/// The limit of what recovery can tell, written down. Damage is noticed by the good batch after it. Where
-/// it runs from some point to the end of the newest segment there is none, however many batches it
-/// covers, and a file cut short between two batches shows nothing at all. Within one segment only: any
-/// segment before the newest is known to be complete.
-test "damage that reaches the end of the log passes for an unfinished write" {
+/// Every step of the note may fail, and the queue goes on. What was noted before stays.
+test "a note that cannot be written stops nothing" {
+    for fault in [durq.Fault.Append, .Sync, .SyncDropsData, .Open, .SyncDir] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            {
+                // The first call of each kind is for the new segment, the second for the note.
+                durq.DiskCtl.arm(fault, 1)
+                let q = durq.Queue.open("/q", durq.Config {})?
+                defer q.abandon()
+                assert !durq.DiskCtl.disarm() && !q.gauges().note_ok
+                for i in 0..4u64 { let _ = q.enqueue("a", [i.to_u8()], durq.EnqueueOpts {})? }
+                q.compact()?
+            }
+            durq.DiskCtl.restart()
+            assert durq.log.read_note("/q") <= 1
+            assert opens()? == .Ok(4)
+            assert durq.log.read_note("/q") == 5
+        }
+    }
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config {})?
+        defer q.abandon()
+        let _ = q.enqueue("a", [], durq.EnqueueOpts {})?
+        durq.DiskCtl.arm(.Append, 1)
+        let _ = q.enqueue("a", [], durq.EnqueueOpts {})?
+        assert !q.gauges().note_ok && durq.log.read_note("/q") == 2
+        let _ = q.enqueue("a", [], durq.EnqueueOpts {})?
+        assert durq.log.read_note("/q") == 2 && q.stats("a")?.ready == 3
+    }
+}
+
+test "the note's limit and its frames" {
+    assert durq.log.note_limit(0) == 34 && durq.log.note_limit(1000) == 250 && durq.log.note_limit(1_000_000) == 4096
+    assert durq.log.noted([]) == 0
+    // A good frame of another kind or size is no note.
+    for (kind, size) in [(durq.log.T_NOTE, 16u64), (33u8, 8)] {
+        let b: Vec<u8> = []
+        let at = durq.log.begin(mut b, kind)
+        for _ in 0..size { b.push(1) }
+        durq.log.seal(mut b, at)
+        assert durq.log.noted(b) == 0
+    }
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        let n = durq.log.Note.start("/q", 1, 34)
+        let sizes: Vec<u64> = []
+        for lsn in 2..6u64 {
+            n.write(lsn)
+            assert durq.log.read_note("/q") == lsn
+            sizes.push(durq.Disk.read_all("/q/$NOTE")?.len())
+        }
+        n.stop()
+        assert sizes == [34, 17, 34, 17]
+    }
+}
+
+/// So a power loss never takes the note back further than the start of the newest segment.
+test "finishing a segment makes the note durable" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", small())?
+        defer q.abandon()
+        let (before, added) = (segments()?.len(), 0u64)
+        while segments()?.len() == before {
+            let _ = q.enqueue("a", [], durq.EnqueueOpts {})?
+            added += 1
+        }
+        // The record that began the new segment is the only one the note may miss.
+        for seed in 0..32u64 {
+            let saved = durq.DiskCtl.save()
+            durq.DiskCtl.crash(seed)
+            assert durq.log.read_note("/q") >= added
+            durq.DiskCtl.restore(move saved)
+        }
+    }
+}
+
+test "the note keeps up with the log and stays small" {
     provide { durq.SimDisk(), durq.SimTime() } {
         {
             let q = durq.Queue.open("/q", durq.Config {})?
             defer q.abandon()
-            for i in 0..4u64 { let _ = q.enqueue("a", [i.to_u8()], durq.EnqueueOpts {})? }
-        }
-        durq.DiskCtl.restart()
-        let path = "/q/${durq.log.segment_name(1)}"
-        let b = durq.Disk.read_all(path)?
-        let batch = (b.len() - durq.log.SEGMENT_HEAD) / 4
-        for kept in 0..4u64 {
-            let end = durq.log.SEGMENT_HEAD + kept * batch
-            for garbage in [false, true] {
-                let before = durq.DiskCtl.save()
-                let bytes = b[0..end].to_vec()
-                if garbage { while bytes.len() < b.len() { bytes.push(165) } }
-                replace(path, bytes)?
-                assert opens()? == .Ok(kept)
-                durq.DiskCtl.restore(move before)
-                durq.DiskCtl.restart()
+            let longest: u64 = 0
+            for i in 0..600u64 {
+                let _ = q.enqueue("a", [], durq.EnqueueOpts {})?
+                assert durq.log.read_note("/q") == i + 2 && q.gauges().note_ok
+                longest = std.num.max(longest, durq.Disk.read_all("/q/$NOTE")?.len())
             }
+            assert longest == 4096 / 17 * 17
         }
-        // One good batch after the damage is enough.
-        durq.DiskCtl.rot(path, durq.log.SEGMENT_HEAD + 2 * batch + 30)
-        assert opens()? is .Err(_)
+        durq.Queue.open("/q", durq.Config {})?.close()?
+        // Closing makes it durable, so a power loss after that keeps the newest.
+        for seed in 0..16u64 {
+            let before = durq.DiskCtl.save()
+            durq.DiskCtl.crash(seed)
+            assert durq.log.read_note("/q") == 601
+            durq.DiskCtl.restore(move before)
+        }
     }
 }
 
@@ -158,7 +378,8 @@ test "a log stored inside a payload does not look like a batch" {
         durq.log.encode(mut inner, .Ack { id: 1, attempt: 1 })
         add(inner)?
         durq.DiskCtl.restart()
-        // Damage the only batch. It may be an unfinished write, whatever its payload says.
+        // Damage the only batch. Without a note it may be an unfinished write, whatever its payload says.
+        durq.Disk.remove("/q/$NOTE")?
         durq.DiskCtl.rot("/q/${durq.log.segment_name(1)}", 50)
         assert opens()? == .Ok(0)
     }
@@ -311,9 +532,9 @@ test "files a crash left behind are removed for good" {
         {
             let q = durq.Queue.open("/q", small())?
             defer q.abandon()
-            // New segment: create, write, sync, sync the directory. Snapshot: the same and a rename. Then
-            // the power goes before the first old file is removed.
-            durq.DiskCtl.cut_after(10, false)
+            // New segment: create, write, sync, sync the directory. The note: sync. Snapshot: as the segment,
+            // and a rename. Then the power goes before the first old file is removed.
+            durq.DiskCtl.cut_after(11, false)
             assert (try q.compact()) is .Err(_)
         }
         durq.DiskCtl.crash(1)

@@ -88,6 +88,19 @@ def snapshot(data):
     return lsn, jobs
 
 
+NOTE = "/q/durable"
+
+
+def noted(data):
+    """What the note says: its last good frame counts."""
+    lsn = 0
+    for _, kind, body in frames(data):
+        if kind != 32:
+            break
+        lsn = struct.unpack_from("<Q", body)[0]
+    return lsn
+
+
 def name(path):
     m = re.fullmatch(r"/q/(wal|snap)-(\d{20})\.(?:seg|snap)(\.tmp)?", path)
     return (m[1] + (".tmp" if m[3] else ""), int(m[2])) if m else ("dir", 0)
@@ -118,6 +131,11 @@ def storage_trace(events):
     out, size = [], {}
     for e in events:
         kind = e["e"]
+        if e.get("p") == NOTE:
+            # Creating and syncing it changes nothing that a later event does not show.
+            if kind == "append" and e["how"] == "ok":
+                out.append(dict(e="note", lsn=noted(bytes.fromhex(e["hex"]))))
+            continue
         if kind in ("create", "rename", "remove", "sync_dir", "sync", "append"):
             p, line = name(e["p"]), dict(e=kind, p=name(e["p"]), how=e["how"])
             if kind == "rename":
@@ -135,8 +153,10 @@ def storage_trace(events):
                 size[p] = at + len(data)
             out.append(line)
         elif kind == "power":
-            size = {name(p): len(h) // 2 for p, h in e["disk"]}
-            out.append(dict(e=kind, disk={name(p): content(p, bytes.fromhex(h)) for p, h in e["disk"]}))
+            log = {p: bytes.fromhex(h) for p, h in e["disk"]}
+            note = noted(log.pop(NOTE, b""))
+            size = {name(p): len(b) for p, b in log.items()}
+            out.append(dict(e=kind, disk={name(p): content(p, b) for p, b in log.items()}, note=note))
         elif kind == "kill":
             out.append(dict(e=kind))
         elif kind == "told":
@@ -243,7 +263,7 @@ def commit_trace(events):
             out.append(dict(e="call", c=e["c"], id=calls[at]))
         elif e["e"] == "return":
             out.append(dict(e="return", c=e["c"], id=e["id"]))
-        elif e["e"] in ("append", "sync"):
+        elif e["e"] in ("append", "sync") and e["p"] != NOTE:
             got = [r[1] for r in records(bytes.fromhex(e["hex"]))]
             out.append(dict(e=e["e"], how=e["how"], last=max(got, default=0)))
     return out
@@ -262,7 +282,7 @@ def threads_part(durq, seeds, canary):
 # Planted bugs that show in what the code does to a healthy disk. The others need damage or a full disk,
 # which traces leave out; Storage.tla and Space.tla cover those.
 CANARIES = ["ack-before-sync", "no-segment-dir-sync", "no-snapshot-dir-sync", "retry-failed-sync", "accept-stale-ack",
-            "no-lease-records", "wall-clock-leases", "trust-page-cache", "trust-snapshot-name"]
+            "no-lease-records", "wall-clock-leases", "trust-page-cache", "trust-snapshot-name", "note-before-sync"]
 
 
 # The ones that real threads can run into.

@@ -100,6 +100,27 @@ def check(binary, fixture):
             new = [s.call(f"/queues/{q}/jobs", dict(payload="bmV3", run_at_ms=0))[1]["id"] for _ in range(20)]
             assert len(set(new)) == 20
         s.kill()
+        # As after going back to an older version and forward again: the note is there, and behind.
+        note = pathlib.Path(tmp, "q", "durable")
+        stale = note.read_bytes()
+        s = Server(binary, tmp + "/q")
+        last = s.call("/queues/probe/jobs", dict(payload=""))[1]["id"]
+        assert s.call(f"/jobs/{last}", method="DELETE")[0] == 204
+        s.kill()
+        newer = note.read_bytes()
+        assert newer != stale
+        # Cut short, the log is refused if the note knows better, and opens if it does not.
+        newest = max(pathlib.Path(tmp, "q").glob("wal-*"))
+        whole = newest.read_bytes()
+        newest.write_bytes(whole[:-5])
+        for known, code in ((newer, 1), (stale, 0), (None, 0)):
+            note.unlink(missing_ok=True)
+            if known is not None:
+                note.write_bytes(known)
+            r = subprocess.run([binary, "inspect", "--dir", tmp + "/q"], capture_output=True, text=True)
+            assert r.returncode == code, r.stdout
+        newest.write_bytes(whole)
+        note.write_bytes(stale)
         files = subprocess.run([binary, "inspect", "--dir", tmp + "/q"], capture_output=True, text=True)
         assert files.returncode == 0, files.stdout
         after = contents(binary, tmp + "/q")

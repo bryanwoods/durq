@@ -26,7 +26,6 @@ e2ddbb26  src/log/record.blood  out.push_u64_le(1)
 
 # Cannot happen: every lane and segment looked up there exists, and the state machine accepts its own records.
 5ac3eff8  src/log/snapshot.blood  let done = match s.lanes.get_view(q) { .Some(l) => l.stats.done, .None => 1 }
-8e7edaf2  src/log/recovery.blood  let _ = segments.pop() ?? 1
 dddf8a9e  src/queue.blood  ()
 
 # Only the position inside an error that nobody reads.
@@ -58,7 +57,7 @@ b11d9f9e  src/log/record.blood  let at = b.len() - MARK + 2
 ef08abbe  src/queue.blood  while !std.sync.Shared.with(flag, { f => f.wait_timeout(60000000001) }) {}
 
 # A batch is never one byte.
-c9a94357  src/queue.blood  if job.bytes.len() > 1 { w.write(job.bytes, job.first)? }
+3e8c7e5f  src/queue.blood  if job.bytes.len() > 1 { w.write(job.bytes, job.first, job.next)? }
 
 # Would need a batch marker that overlaps the end of a good record.
 a982ddfa  src/log/inspect.blood  if is_last && last_batch(bytes, at - 1) is .None { out.torn_tail = .Some("$name $end") } else { out.problems.push("$name $end") }

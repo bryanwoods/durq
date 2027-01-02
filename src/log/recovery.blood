@@ -142,6 +142,14 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
         }
     }
     if lsn < base { fail Corrupt { file: snapshot_name(base), why: "the log ends at record $lsn, before this snapshot" } }
+    // Nothing has been changed yet, and the next start will find the same.
+    let known = read_note(dir)
+    if lsn < known && !(canary is .IgnoreNote) {
+        fail Corrupt {
+            file: if segments.len() > 0 { segment_name(segments[segments.len() - 1]) } else { NOTE },
+            why: "records $lsn to ${known - 1} were safely written and are missing from the end of the log. To open it without them, delete the file `$NOTE` in this directory",
+        }
+    }
     state.end_leases()
 
     let tail = if segments.len() == 0 {

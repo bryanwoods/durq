@@ -33,12 +33,16 @@ VARIABLES
   torn,     \* recovery: may the last segment end in an unfinished write?
   good,     \* recovery: how many items of the last segment to keep
   got,      \* recovery: the records it found, {0} before it has looked
+  note,     \* the note of how far the log is durable, as reads show it: every record before this. 0 for none
+  noted,    \* what the note may say after the power goes, besides nothing
+  cut,      \* damage has reached the end of the log since the queue was last open
   crashes, faults, compactions, rots
 
 disk == <<files, live, dur, dirops>>
+side == <<note, noted, cut>>
 counts == <<crashes, faults, compactions, rots>>
 prog == <<pc, todo, tail, next, batch, synced, acked, base, torn, good, got>>
-vars == <<disk, prog, counts>>
+vars == <<disk, prog, counts, side>>
 
 X == <<"X", 0>>
 None == {0}
@@ -171,13 +175,14 @@ Look ==
 At(p) == pc = p
 Goto(p) == pc' = p
 Keep(S) == UNCHANGED S
-Same == UNCHANGED counts
+Same == UNCHANGED <<counts, side>>
 
 Init ==
   /\ files = <<>> /\ live = <<>> /\ dur = <<>> /\ dirops = <<>>
   /\ pc = "down" /\ todo = "none" /\ tail = 0 /\ next = 1 /\ batch = 0 /\ synced = 1 /\ acked = 1
   /\ base = 1 /\ torn = TRUE /\ good = 0 /\ got = None
   /\ crashes = 0 /\ faults = 0 /\ compactions = 0 /\ rots = 0
+  /\ note = 0 /\ noted = {} /\ cut = FALSE
 
 \* A batch of k records is taken and the leader starts to write it, in a new segment if `roll`.
 MustRoll(k) == Len(files[tail].cache) > 1 /\ Len(files[tail].cache) + k > SegItems
@@ -192,7 +197,7 @@ BeginCompact ==
   /\ At("idle") /\ compactions < MaxCompactions /\ Len(files[tail].cache) > 1
   /\ compactions' = compactions + 1
   /\ Goto("create") /\ todo' = "snap"
-  /\ UNCHANGED <<disk, tail, next, batch, synced, acked, base, torn, good, got, crashes, faults, rots>>
+  /\ UNCHANGED <<disk, tail, next, batch, synced, acked, base, torn, good, got, crashes, faults, rots, side>>
 
 Create ==
   /\ At("create") /\ Open(Wal(next)) /\ tail' = InoOf(Wal(next)) /\ Goto("head")
@@ -211,11 +216,21 @@ HeadDir ==
 BatchItems == <<<<"M", next>>>> \o [k \in 1..batch |-> <<"R", next + k - 1>>]
 AppendBatch ==
   /\ At("append") /\ Write(tail, BatchItems) /\ next' = next + batch
-  /\ IF Bug = "AckBeforeSync" THEN synced' = next' /\ Goto("idle") ELSE UNCHANGED synced /\ Goto("sync")
-  /\ UNCHANGED <<todo, tail, batch, acked, base, torn, good, got>> /\ Same
+  /\ IF Bug = "AckBeforeSync" THEN synced' = next' /\ Goto("note") ELSE UNCHANGED synced /\ Goto("sync")
+  /\ IF Bug = "NoteBeforeSync" THEN note' = next' /\ noted' = noted \cup {next'} /\ UNCHANGED cut ELSE UNCHANGED side
+  /\ UNCHANGED <<todo, tail, batch, acked, base, torn, good, got>> /\ UNCHANGED counts
 SyncBatch ==
-  /\ At("sync") /\ Sync(tail) /\ synced' = next /\ Goto("idle")
+  /\ At("sync") /\ Sync(tail) /\ synced' = next /\ Goto("note")
   /\ UNCHANGED <<todo, tail, next, batch, acked, base, torn, good, got>> /\ Same
+
+\* The note follows the fsync, and is not synced itself. It goes at the end of a small file, which is
+\* emptied first when it is full, so after a power loss it may hold an older note, or none. A write that fails
+\* may spoil the file. That is no reason to stop: the log is durable without it.
+NoteValue == IF got = None THEN synced ELSE next
+WriteNote ==
+  /\ At("note") /\ Goto(IF got = None THEN "idle" ELSE "open") /\ UNCHANGED cut
+  /\ (note' = NoteValue /\ noted' = noted \cup {NoteValue}) \/ UNCHANGED <<note, noted>> \/ (note' = 0 /\ UNCHANGED noted)
+  /\ UNCHANGED <<disk, todo, tail, next, batch, synced, acked, base, torn, good, got>> /\ UNCHANGED counts
 
 \* Callers are told. Only then does losing a record matter.
 AnswerTo(n) ==
@@ -266,7 +281,7 @@ Pick ==
 Read ==
   /\ At("read") /\ UNCHANGED disk
   /\ LET r == Look IN
-     IF ~r.ok THEN Goto("refused") /\ UNCHANGED <<next, good, got, tail, todo>>
+     IF ~r.ok \/ (Bug # "IgnoreNote" /\ r.lsn < note) THEN Goto("refused") /\ UNCHANGED <<next, good, got, tail, todo>>
      ELSE /\ next' = r.lsn /\ good' = r.good /\ got' = r.recs
           /\ IF Names("wal") = {} THEN Goto("create") /\ todo' = "stale" /\ UNCHANGED tail
              ELSE Goto("tailopen") /\ tail' = live[Wal(Max(Names("wal")))] /\ UNCHANGED todo
@@ -304,7 +319,7 @@ StaleStep ==
           ELSE /\ \E n \in StaleSegs \cup StaleSnaps : Remove(n)
                /\ todo' = "stale-sync" /\ UNCHANGED pc
      ELSE /\ IF todo = "stale-sync" THEN SyncDir({tail}) ELSE UNCHANGED disk
-          /\ todo' = "none" /\ Goto("open")
+          /\ todo' = "none" /\ Goto("note")
   /\ UNCHANGED <<tail, next, batch, synced, acked, base, torn, good, got>> /\ Same
 CopyOpen ==
   /\ At("copyopen") /\ Open(SnapTmp(base)) /\ Goto("copywrite")
@@ -324,10 +339,10 @@ CopyDir ==
 \* The queue is open. Whatever it recovered can now be seen, so none of it may be lost later.
 Opened ==
   /\ At("open") /\ synced' = next /\ acked' = next /\ got' = None /\ base' = 1 /\ torn' = TRUE /\ good' = 0
-  /\ Goto("idle") /\ UNCHANGED <<disk, todo, tail, next, batch>> /\ Same
+  /\ Goto("idle") /\ UNCHANGED <<disk, todo, tail, next, batch>> /\ UNCHANGED counts /\ cut' = FALSE /\ UNCHANGED <<note, noted>>
 
 Step ==
-  \/ Create \/ WriteHead \/ HeadSync \/ HeadDir \/ AppendBatch \/ SyncBatch
+  \/ Create \/ WriteHead \/ HeadSync \/ HeadDir \/ AppendBatch \/ SyncBatch \/ WriteNote
   \/ SnapOpen \/ SnapWrite \/ SnapSync \/ SnapName \/ SnapDir \/ Drop
   \/ Clean \/ Pick \/ Read \/ TailOpen \/ TailWrite \/ TailSync \/ TailName \/ TailDir
   \/ StaleStep \/ CopyOpen \/ CopyWrite \/ CopySync \/ CopyName \/ CopyDir \/ Opened
@@ -357,8 +372,9 @@ Fail ==
            \/ At("stale") /\ StaleSegs \cup StaleSnaps = {} /\ todo = "stale-sync"
         /\ dirops' = <<>> /\ UNCHANGED <<live, dur, files>>
   /\ IF Bug = "RetryFailedSync" /\ pc = "sync" THEN UNCHANGED pc ELSE Goto("failed")
-  /\ UNCHANGED <<todo, tail, next, batch, synced, acked, base, torn, good, got, crashes, compactions, rots>>
+  /\ UNCHANGED <<todo, tail, next, batch, synced, acked, base, torn, good, got, crashes, compactions, rots, side>>
 
+NoteLost == \E n \in noted \cup {0} : note' = n /\ noted' = {n} \ {0} /\ UNCHANGED cut
 Forget ==
   /\ Goto("down") /\ todo' = "none" /\ tail' = 0 /\ next' = 1 /\ batch' = 0 /\ synced' = 1
   /\ base' = 1 /\ torn' = TRUE /\ good' = 0 /\ got' = None /\ UNCHANGED acked
@@ -377,24 +393,30 @@ PowerLoss ==
        IN \E c \in [dirty -> UNION {Torn(files[i]) : i \in dirty}] :
             /\ \A i \in dirty : c[i] \in Torn(files[i])
             /\ PowerLossTo(keep, [i \in Range(n) |-> IF i \in dirty THEN c[i] ELSE files[i].stable])
-  /\ Forget
+  /\ Forget /\ NoteLost
 \* Only the process dies. The page cache, and its opinion of what is clean, lives on.
 Kill ==
   /\ crashes < MaxCrashes /\ ~Fresh
-  /\ files' = Prune(files, live, dur, {d.ino : d \in Range(dirops)}) /\ UNCHANGED <<live, dur, dirops>> /\ Forget
+  /\ files' = Prune(files, live, dur, {d.ino : d \in Range(dirops)}) /\ UNCHANGED <<live, dur, dirops>> /\ Forget /\ UNCHANGED side
 
-\* Acknowledged data decays while the queue is down: anything but the newest batch.
+\* Acknowledged data decays while the queue is down. Damage inside the log leaves a good batch after it.
 LastMark(s) == Max({0} \cup {k \in 1..Len(s) : s[k][1] = "M"})
+Newest(n) == n[1] = "wal" /\ n[2] = Max(Names("wal"))
+Spoil(n, s) == files' = [files EXCEPT ![live[n]] = [@ EXCEPT !.stable = s, !.cache = s]]
 Rot ==
   /\ At("down") /\ rots < MaxRot /\ live = dur /\ dirops = <<>> /\ rots' = rots + 1
   /\ \E n \in DOMAIN live : n[1] \in {"wal", "snap"} /\
        LET s == files[live[n]].stable IN
-       \E k \in 1..Len(s) :
-         /\ files[live[n]].pend = <<>>
-         /\ (n[1] = "wal" /\ n[2] = Max(Names("wal"))) => k < LastMark(s)
-         /\ n[1] = "wal" /\ k = 1 => n[2] # Max(Names("wal"))
-         /\ files' = [files EXCEPT ![live[n]] = [@ EXCEPT !.stable[k] = X, !.cache = [s EXCEPT ![k] = X]]]
-  /\ UNCHANGED <<live, dur, dirops, prog, crashes, faults, compactions>>
+       /\ files[live[n]].pend = <<>>
+       /\ \/ \E k \in 1..Len(s) :
+               /\ Newest(n) => k < LastMark(s)
+               /\ Newest(n) /\ k = 1 => FALSE
+               /\ Spoil(n, [s EXCEPT ![k] = X]) /\ UNCHANGED cut
+          \* Damage from item k to the end of the newest segment, or the file cut short there. Nothing in
+          \* the log tells it from an unfinished write. Only the note can.
+          \/ \E k \in 2..Len(s) : \E t \in {<<>>, <<X>>} :
+               /\ Newest(n) /\ Spoil(n, SubSeq(s, 1, k - 1) \o t) /\ cut' = TRUE
+  /\ UNCHANGED <<live, dur, dirops, prog, crashes, faults, compactions, note, noted>>
 
 Next == (\E k \in 1..MaxBatch : Begin(k, At("idle") /\ MustRoll(k))) \/ BeginCompact \/ Answer \/ Step \/ Fail \/ PowerLoss \/ Kill \/ Rot
 Spec == Init /\ [][Next]_vars /\ WF_vars(Step) /\ WF_vars(Answer)
@@ -402,12 +424,15 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Step) /\ WF_vars(Answer)
 ---------------------------------------------------------------------------
 (* What must hold. *)
 
-\* Recovery finds an unbroken run of records from the first, including every acknowledged one.
-NothingLost == got # None => got = 1..(next - 1) /\ acked <= next
+\* Recovery finds an unbroken run of records from the first, including every acknowledged one. Damage that
+\* reaches the end of the log may cost those the note does not cover, and no others.
+NothingLost == got # None => got = 1..(next - 1) /\ (acked <= next \/ (cut /\ note <= next))
 \* Nothing is acknowledged before it would survive.
 Survives == UNION {{r[2] : r \in {x \in Range(files[i].stable) : x[1] = "R"}} \cup
                    UNION {1..(r[2] - 1) : r \in {x \in Range(files[i].stable) : x[1] = "S"}} : i \in Range(dur)}
 AckedIsDurable == (pc \notin {"down", "refused", "read"} /\ rots = 0) => 1..(acked - 1) \subseteq Survives
+\* The note never promises what the disk does not hold, whichever version of it survives.
+NoteIsTrue == (pc \notin {"down", "refused", "read"} /\ rots = 0) => \A n \in noted \cup {note} : n = 0 \/ 1..(n - 1) \subseteq Survives
 \* Only damage stops the queue from opening.
 RefusesOnlyDamage == At("refused") => rots > 0
 \* Two segments never share a name.

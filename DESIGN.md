@@ -16,6 +16,7 @@ Filling the disk would fail the queue and leave recovery no space to work in. So
 - that compaction's snapshot, next to the old one
 - one oversized batch, as when every lease runs out together
 - recovery's copies of the last segment and, if files it replaces are still there, of the snapshot
+- the note of how far the log is durable, up to 4 KiB
 - a fixed reserve
 
 It adds up to about 3.5 times the live data just after a compaction. A compaction never starts unless it fits.
@@ -32,13 +33,24 @@ An enqueue can carry a key. While a job with that key exists in the queue, the s
 |---|---|
 | `wal-<first record>.seg` | 16-byte header, then batches: a marker holding its own file offset and first record number, then records. Everything is framed as length, CRC-32C, type, body |
 | `snap-<record>.snap` | every live job before that record, with a CRC over the whole file |
+| `durable` | how far the log is known to be durable |
 | `LOCK` | held while the directory is open |
 
 A new segment's header and name are made durable before any record goes in. So a bad record can be an unfinished write only in the last segment.
 
 Batches are written one at a time, each only after the one before is durable. So only the last batch can be unfinished. If any batch marker follows a bad record, that record had been synced and the disk damaged it. Recovery trims an unfinished last batch and refuses to open for anything else.
 
-**One case cannot be told apart.** Damage is recognized by an intact batch after it. If the damage reaches the end of the newest segment there is none, and it looks exactly like an unfinished write, so everything from the first bad byte on is trimmed. That may be one batch or many: a garbage sector can cover several, and a file cut short between two batches shows no bad byte at all. Older segments are not affected, because the next one says where they must end. Logs from before batches were marked get an older, weaker rule: any bad record in the last segment is trimmed.
+**Damage that reaches the end.** If the damage runs to the end of the newest segment, no intact batch follows it, and it looks exactly like an unfinished write. It may cover many batches, and a file cut short between two of them shows no bad byte at all. Older segments are not affected, because the next one says where they must end. So a small file beside the log, `durable`, notes the first record number not yet known to be durable. If the intact log ends before that, recovery refuses to open and changes nothing.
+
+- **When it is written.** After a batch's fsync succeeds and before anybody is answered. It is not synced then. It is synced, at no cost to most commits, when the queue opens or closes and when a segment is finished.
+- **Why it causes no false refusal.** Each note was true when written and stays true, since a durable record is never dropped. A lost, torn or old note therefore claims less than the truth, never more. Notes are appended as checksummed frames and the last intact one counts, so a torn write does not harm the one before. The file is emptied when it reaches 4 KiB.
+- **When it fails.** If the note cannot be written, the queue goes on without it until the next start, and `durq_note_ok` shows 0. A missing or unreadable note means recovery works as it did before there was one.
+- **After running an older version.** That version ignores the note, which is then behind and notices less until a newer one opens the queue.
+- **What can put it ahead of the log.** Copying the directory while the server runs, restoring only some of the files, or deleting segments. The refusal is then right: records are missing. Deleting `durable` accepts the loss.
+
+What stays undetected: damage that reaches the end of the newest segment when everything it took was newer than the note. After a power loss those can be all the batches in that segment.
+
+Logs from before batches were marked get an older, weaker rule: any bad record in the last segment is trimmed, unless the note covers it.
 
 Compaction starts a new segment, writes a snapshot to a temporary file, fsyncs it, renames it, fsyncs the directory, and only then deletes what the snapshot replaces.
 
@@ -56,7 +68,7 @@ Lease deadlines use monotonic time and are never logged. A restart ends every le
 | Property and fuzz tests | Random operations against a naive model; random records, snapshots and directories, mostly with correct checksums; random HTTP requests, framed in different ways |
 | Simulator | The real queue, log and recovery code on a simulated disk and clock |
 | Threads | Real threads sharing commits on the simulated disk, with failures: their histories are checked for linearizability, and their disk calls against the specification |
-| Damage test | Every byte of every file in a small log, damaged one at a time |
+| Damage test | Every byte of every file in a small log, damaged one at a time; the newest segment cut short or overwritten to its end, with every version of its note |
 | Linearizability | Concurrent HTTP clients of the real server, which is killed under them |
 | Kill test | The real server on a real disk, killed under load |
 | Power-cut test | The real server in a virtual Linux machine on ext4, with the whole machine killed under load |
@@ -80,32 +92,34 @@ After every step the queue's answer is compared with the model's. After every cr
 | I4 | Attempts never exceed the limit or go backwards |
 | I5 | Due jobs get leased when workers are idle |
 | I6 | Recovering twice gives the same bytes as once |
-| I7 | Damage outside an unfinished last write is always reported |
+| I7 | Damage is always reported, unless it reaches the end of the log and the note does not cover what it took |
 | I8 | A failed queue answers nothing and writes nothing |
 | I9 | The queue never fails by filling the disk itself |
 | model | Any other difference from the model |
 
 ### Planted bugs
 
-A simulator that finds nothing proves nothing, so `durq sim --canaries` plants thirteen known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
+A simulator that finds nothing proves nothing, so `durq sim --canaries` plants fifteen known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
 
-Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways.
+Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways. The note now also catches some of what the bugs in recovery let through, so fewer seeds catch those than before there was one.
 
 | Planted bug | Seeds that caught it | Broke, judging by answers only |
 |---|---|---|
 | Answer before the fsync | 199 | I1 |
-| Don't fsync the directory after creating a segment | 192 | I1 |
-| Don't fsync the directory after renaming a snapshot | 62 | I1 |
-| Retry a failed fsync and carry on | 114 | I1 |
+| Don't fsync the directory after creating a segment | 193 | I1 |
+| Don't fsync the directory after renaming a snapshot | 69 | I1 |
+| Retry a failed fsync and carry on | 112 | I1 |
 | Accept a stale ack | 200 | I2 |
 | Don't log leases | 200 | I1, I4 |
-| Skip damage in the middle of the log | 134 | I7 |
+| Skip damage in the middle of the log | 100 | I7 |
 | Time leases by the wall clock | 200 | I1, I2, I3, I4, I5 |
-| Truncate the tail in place after a failed fsync | 123 | I1 |
-| Keep no room free on the disk | 31 | I1, I9 |
-| Trust a bad tail even when later batches follow it | 122 | I7 |
-| Trust a snapshot's name after a failed directory fsync | 15 | I1 |
-| Delete a half-created segment before reading the one behind it | 80 | I7 |
+| Truncate the tail in place after a failed fsync | 119 | I1 |
+| Keep no room free on the disk | 28 | I1, I9 |
+| Trust a bad tail even when later batches follow it | 56 | I7 |
+| Trust a snapshot's name after a failed directory fsync | 12 | I1 |
+| Delete a half-created segment before reading the one behind it | 33 | I7 |
+| Note a batch as durable before its fsync | 67 | I1 |
+| Ignore the note | 91 | I7 |
 
 ## Not checked
 

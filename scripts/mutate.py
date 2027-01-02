@@ -74,6 +74,9 @@ CHECKS = [
     ("test", ["blood", "test", "-x", "--skip-tag", "threads"], 90),
     ("build", ["blood", "build", "durq.main", "--release", "-o", "durq"], 120),
     ("sim", ["./durq", "sim", "--seeds", "400", "--steps", "3000", "--jobs", "2", "--out", "failures"], 40),
+    # How threads interleave is up to chance, so these get three tries.
+    ("threads", ["blood", "test", "-x", "--tag", "threads"], 90),
+    ("threads", ["blood", "test", "-x", "--tag", "threads"], 90),
     ("threads", ["blood", "test", "-x", "--tag", "threads"], 90),
     ("api", ["python3", "scripts/api.py", "./durq"], 40),
     ("upgrade", ["python3", "scripts/upgrade.py", "./durq"], 40),

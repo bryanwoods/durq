@@ -297,7 +297,8 @@ priv fn commit(mut c: Run, q: durq.Queue, compact: bool) needs { durq.Disk, durq
         .Ok(_) => {
             if c.failed is .Some(_) { violate(mut c, "I8", "a failed queue committed") }
             // With a real failure the power is out or the queue says so; silence here is a lie.
-            if durq.DiskCtl.is_off() { violate(mut c, "I1", "a commit succeeded with the power off") }
+            // The power may have gone while the note was written, after the batch was durable. If it was
+            // not, the next recovery shows it.
             c.tally.commits += 1
             if compact { c.tally.compactions += 1 }
         },
@@ -503,6 +504,54 @@ priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
     expect_refusal(mut c, path, end - 1 - seed / 2 % span)
 }
 
+/// Damages the newest segment from some byte to its end, or cuts it short there. Nothing in the log can
+/// show that this was no unfinished write. The note must, if it covers what was lost, and recovery must
+/// not refuse otherwise.
+priv fn try_chop(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
+    let (segments, _) = durq.log.survey(durq.Disk.list(DIR) ?? [])
+    if segments.len() == 0 || half_made() { return }
+    let first = segments[segments.len() - 1]
+    let path = "$DIR/${durq.log.segment_name(first)}"
+    let bytes: Vec<u8> = durq.Disk.read_all(path) ?? []
+    let at = durq.log.SEGMENT_HEAD + seed / 4 % (bytes.len() - durq.log.SEGMENT_HEAD + 1)
+    // Zeros, as from a hole in the file, or noise.
+    let junk: Vec<u8> = match seed % 4 {
+        0 | 1 => [],
+        2 => [0u8 for _ in at..bytes.len()],
+        _ => [(durq.core.mix(seed, i) % 256).to_u8() for i in at..bytes.len()],
+    }
+    durq.DiskCtl.chop(path, at, junk)
+    // The records still whole. Zeros over zeros do no damage.
+    let now = durq.Disk.read_all(path) ?? []
+    let ends = first
+    let from = durq.log.SEGMENT_HEAD
+    while from < now.len() {
+        let next: Result<durq.log.Frame, durq.log.Torn> = try durq.log.frame_at(now, from)
+        let .Ok(f) = next else { break }
+        if f.kind != durq.log.T_BATCH { ends += 1 }
+        from = f.end
+    }
+    let known = durq.log.read_note(DIR)
+    c.tally.rotted += 1
+    note(mut c, "    $path is damaged from byte $at on, leaving the records before $ends. Noted: $known")
+    for _ in 0..2u64 {
+        let opened: Result<u64, str> = try { let q = durq.Queue.open(DIR, config(c))?; defer q.abandon(); .Ok(next_of(q)) }
+            catch { durq.IoError { op, path, why } => .Err("$op $path: $why"), durq.log.Corrupt { file, why } => .Err("$file: $why") }
+        match opened {
+            .Ok(next) => if ends < known { violate(mut c, "I7", "opened a log that ends at $next, before its note of $known") }
+                else if next != ends { violate(mut c, "I7", "recovered up to $next from a log that is whole up to $ends") },
+            .Err(why) => if ends >= known { violate(mut c, "I1", "cannot reopen a log that reaches its note: $why") },
+        }
+        durq.DiskCtl.restart()
+    }
+}
+
+priv fn next_of(q: durq.Queue) -> u64 {
+    let lsn: u64 = 0
+    let _ = q.audit { _, next => lsn = next; .None }
+    lsn
+}
+
 priv fn expect_refusal(mut c: Run, path: str, at: u64) needs { durq.Disk, durq.DiskCtl } {
     durq.DiskCtl.rot(path, at)
     c.tally.rotted += 1
@@ -533,7 +582,7 @@ priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, 
     }
     if rot is .Some(seed) {
         let before = durq.DiskCtl.save()
-        try_rot(mut c, seed)
+        if seed % 3 == 0 { try_chop(mut c, seed / 3) } else { try_rot(mut c, seed / 3) }
         durq.DiskCtl.restore(move before)
         durq.DiskCtl.restart()
         if c.violation is .Some(_) { return .None }

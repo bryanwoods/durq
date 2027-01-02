@@ -35,5 +35,5 @@ To check that this comparison can fail, `trace.py --canaries` runs the code with
 
 - Anything beyond the bounds: a few records, crashes, failures and callers at once.
 - That the code follows the specification outside the runs that were traced. Traces do not include damage at rest or a full disk; the simulator's own checks cover those.
-- Damage that reaches the end of the newest segment. `Storage.tla` allows it to go unnoticed, as the code does.
+- Damage that reaches the end of the newest segment and took only records newer than the note beside the log. `Storage.tla` allows it to go unnoticed, as the code does. In the model the note may be lost or fall behind at any power loss.
 - A disk that reports a flush it did not do.

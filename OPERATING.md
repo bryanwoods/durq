@@ -14,6 +14,7 @@ The server listens on 127.0.0.1 and has no authentication: **anyone who can run 
 | `durq_refused_full_total` rises | new jobs are being refused for lack of room |
 | `durq_disk_free_bytes` falls | act before jobs are refused |
 | `durq_queue_jobs{state="dead"}` rises | jobs are running out of attempts |
+| `durq_note_ok` is 0 | damage at the end of the log would go unnoticed; restart when the disk is healthy |
 | `durq_commit_seconds` | how long the disk takes; every answer waits for it |
 
 ## When something goes wrong
@@ -23,6 +24,8 @@ The server listens on 127.0.0.1 and has no authentication: **anyone who can run 
 **A write fails.** Requests get 503, the reason goes to stderr, and the process exits with 1. Restarting recovers everything that was acknowledged.
 
 **It refuses to start, saying the log is damaged.** Part of the log that had been safely written has changed, so the disk or something else altered it. durq won't guess. Run `durq inspect --dir D` to see where, and restore from a backup.
+
+If it says that records are missing from the end of the log, the log was cut short or overwritten there, or files were deleted or copied while the server ran. To go on without those records, delete the file `durable` in the queue's directory. What was lost stays lost, and may include finished jobs coming back.
 
 **Requests get no answer.** They may have taken effect. Send enqueues with a `key` so they are safe to repeat. Acks are safe to repeat: a 409 means the job is finished or was given to someone else.
 
@@ -42,4 +45,4 @@ Stop the server and copy the directory. Copying it while the server runs can giv
 
 ## Upgrade it
 
-Stop it, replace the binary, start it. Logs from older versions open. An older binary refuses a log written by a newer one, so go back only with a backup.
+Stop it, replace the binary, start it. Logs from older versions open. An older binary may refuse a log written by a newer one, so go back only with a backup.

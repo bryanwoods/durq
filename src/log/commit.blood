@@ -11,11 +11,12 @@ pub struct Writer {
     pub snap_bytes: u64,
     pub segment_bytes: u64,
     pub canary: durq.core.Canary,
+    pub note: Note,
 }
 
-/// Appends a batch whose first record is `first`, and returns only once it is durable. Any failure is
+/// Appends a batch of the records from `first` up to `next`, and returns only once it is durable. Any failure is
 /// final: after a failed fsync the kernel may have dropped the pages, so it is never retried.
-pub fn Writer.write(mut w: Writer, batch: [u8], first: u64) needs { durq.Disk } fails { durq.IoError } {
+pub fn Writer.write(mut w: Writer, batch: [u8], first: u64, next: u64) needs { durq.Disk } fails { durq.IoError } {
     if w.tail_len > SEGMENT_HEAD && w.tail_len + batch.len() > w.segment_bytes { w.roll(first)? }
     let out = Vec.with_capacity<u8>(batch.len() + MARK)
     mark(mut out, w.tail_len, first)
@@ -24,11 +25,13 @@ pub fn Writer.write(mut w: Writer, batch: [u8], first: u64) needs { durq.Disk } 
     w.tail_len += out.len()
     w.wal_bytes += out.len()
     if w.canary is .AckBeforeSync { return }
+    if w.canary is .NoteBeforeSync { w.note.write(next) }
     if w.canary is .RetryFailedSync {
         durq.Disk.sync(w.tail) catch { _ => durq.Disk.sync(w.tail)? }
         return
     }
     durq.Disk.sync(w.tail)?
+    w.note.write(next)
 }
 
 /// Starts segment `first`. Everything in the old one is already durable.
@@ -38,6 +41,7 @@ priv fn Writer.roll(mut w: Writer, first: u64) needs { durq.Disk } fails { durq.
     w.tail = next
     w.tail_len = SEGMENT_HEAD
     w.wal_bytes += SEGMENT_HEAD
+    w.note.sync()
 }
 
 /// Installs `snapshot`, which covers every record before `lsn`, then drops the files it replaces.

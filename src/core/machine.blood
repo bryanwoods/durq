@@ -43,6 +43,10 @@ pub enum Canary {
     TrustSnapshotName,
     /// Delete a segment that was still being created, before looking at the one behind it.
     DropHalfMade,
+    /// Note a batch as durable before its fsync.
+    NoteBeforeSync,
+    /// Open a log that ends before its note.
+    IgnoreNote,
 }
 
 pub struct Machine { pub state: State, pub canary: Canary }
