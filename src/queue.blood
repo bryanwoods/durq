@@ -345,20 +345,21 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
 }
 
 /// One leader step: writes and syncs everything staged so far.
-pub fn Queue.commit(q: Queue) needs { Disk } fails { QueueFailed } {
+pub fn Queue.commit(q: Queue) needs { Disk, Clock } fails { QueueFailed } {
     commit_outside(q, false)?
 }
 
 /// Commits, then snapshots and drops old segments whatever their size.
-pub fn Queue.compact(q: Queue) needs { Disk } fails { QueueFailed } {
+pub fn Queue.compact(q: Queue) needs { Disk, Clock } fails { QueueFailed } {
     commit_outside(q, true)?
 }
 
 /// A commit by somebody who does not lead. It may settle the record of the caller woken to lead next,
 /// who then just leaves, so wake the others here. If somebody leads already, they will do it.
-priv fn commit_outside(q: Queue, force: bool) needs { Disk } fails { QueueFailed } {
+priv fn commit_outside(q: Queue, force: bool) needs { Disk, Clock } fails { QueueFailed } {
     let done: Result<(), QueueFailed> = q.io.with { mut w => try commit_held(q, mut w, force) }
-    notify(q.mem.with { mut s => if s.leading { Vec.new_linear<Waiter>() } else { to_wake(mut s) } })
+    Clock.turn()
+    notify(q.mem.with { mut s => if s.leading || q.cfg.canary is .LeaveAsleep { Vec.new_linear<Waiter>() } else { to_wake(mut s) } })
     if done is .Err(_) { fail QueueFailed {} }
 }
 
@@ -378,6 +379,7 @@ priv enum Role { Done, Lead, Follow(std.sync.Shared<std.sync.WaitFlag>) }
 /// Blocks until every record before `lsn` is durable, leading a commit if nobody else is.
 pub fn Queue.wait(q: Queue, lsn: u64) needs { Disk, Clock } fails { QueueFailed } {
     loop {
+        Clock.turn()
         let role: Role = q.mem.with { mut s =>
             if s.durable >= lsn { Role.Done }
             else if s.failed is .Some(_) { fail QueueFailed {} }
@@ -411,6 +413,7 @@ priv fn lead(q: Queue) needs { Disk, Clock } {
     // A failure is recorded in the queue, where everyone woken below will find it.
     let _: Result<(), QueueFailed> = q.io.with { mut w => try commit_held(q, mut w, false) }
     let took = Clock.mono_now() - began
+    Clock.turn()
     let wake: Vec<Waiter> = q.mem.with { mut s =>
         s.g.commits += 1
         s.g.commit_ns += took
@@ -550,7 +553,7 @@ pub fn Queue.dead(q: Queue, queue: str, after: u64, limit: u64) -> Vec<durq.core
 }
 
 /// Commits what is staged and releases the directory. The files are closed even when that fails.
-pub fn Queue.close(move q: Queue) needs { Disk } fails { QueueFailed } {
+pub fn Queue.close(move q: Queue) needs { Disk, Clock } fails { QueueFailed } {
     let last: Result<(), QueueFailed> = try q.commit()
     q.io.with { mut w => w.note.sync() }
     q.abandon()

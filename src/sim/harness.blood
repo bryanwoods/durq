@@ -295,7 +295,7 @@ priv fn release(mut c: Run, q: durq.Queue) needs { durq.DiskCtl } {
     c.waiting = move still
 }
 
-priv fn commit(mut c: Run, q: durq.Queue, compact: bool) needs { durq.Disk, durq.DiskCtl } {
+priv fn commit(mut c: Run, q: durq.Queue, compact: bool) needs { durq.Clock, durq.Disk, durq.DiskCtl } {
     let done: Result<(), durq.QueueFailed> = if compact { try q.compact() } else { try q.commit() }
     release(mut c, q)
     match done {

@@ -14,6 +14,7 @@ priv fn times_new() -> std.sync.Shared<std.sync.Mutex<Times>> {
 /// Time that moves only when told to. The wall clock is independent of the monotonic one.
 pub layer SimTime(): Clock, Random, TimeCtl {
     let t: std.sync.Shared<std.sync.Mutex<Times>> = times_new()
+    fn turn() {}
     fn mono_now() -> u64 { std.sync.Shared.with_mutex(t) { mut x => x.mono } }
     fn wall_now() -> i64 { std.sync.Shared.with_mutex(t) { mut x => x.wall } }
     fn sleep(ns: u64) { std.sync.Shared.with_mutex(t) { mut x => x.mono += ns } }

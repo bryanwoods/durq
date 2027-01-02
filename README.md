@@ -264,7 +264,7 @@ Five concurrent HTTP clients use two queues while the server is killed with `SIG
 
 The checker rejected all 250 histories in which one answer had been altered, and all eight servers built with a bug.
 
-The same property is checked inside the process: real threads call the queue on the simulated disk, with compactions and failing fsyncs beside them, and then the power is cut. These tests found a second defect. A compaction requested by a program that embeds the library could leave its waiting threads asleep; the server was not affected ([BUGS.md](BUGS.md), number 6).
+The same property is checked inside the process: real threads call the queue on the simulated disk, with compactions and failing fsyncs beside them, and then the power is cut. The same runs are made in virtual time, where a seed picks which caller goes next, so that a failure can be repeated. These tests found a second defect. A compaction requested by a program that embeds the library could leave its waiting threads asleep; the server was not affected ([BUGS.md](BUGS.md), number 6).
 
 ### Fault injection on the real server
 

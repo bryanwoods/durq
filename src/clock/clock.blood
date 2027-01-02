@@ -6,6 +6,9 @@ pub shareable service Clock {
     /// Wall-clock nanoseconds since the epoch. May jump either way.
     fn wall_now() -> i64;
     fn sleep(ns: u64);
+    /// Called where another thread may get in between two steps of one call. Does nothing in production;
+    /// tests let others go first here.
+    fn turn();
 }
 
 pub shareable service Random {

@@ -52,6 +52,7 @@ pub fn canary_name(c: durq.core.Canary) -> str {
         .ForgetBoot => "forget-boot",
         .SalvageReissues => "salvage-reissues",
         .SalvageSilent => "salvage-silent",
+        .LeaveAsleep => "leave-asleep",
     }
 }
 

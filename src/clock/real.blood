@@ -1,6 +1,7 @@
 namespace durq
 
 pub layer RealClock: Clock needs { std.sys.Clock } {
+    fn turn() {}
     fn mono_now() -> u64 { std.sys.Clock.now() }
     fn wall_now() -> i64 { std.sys.Clock.wall().ns }
     fn sleep(ns: u64) { std.sys.Clock.sleep(std.time.nanos(ns)) }

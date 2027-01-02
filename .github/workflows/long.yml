@@ -43,6 +43,7 @@ jobs:
           - name: threads
             run: |
               blood test durq.sim.threads_tests --release --seeds "$(date +%s):400"
+              blood test durq.sim.threads_tests -k "any order" --engine vm --seeds "$(date +%s):4000"
               blood test durq.sim.threads_tests --tsan --seeds 0:40
               blood build durq.main --asan -o durq-asan
               python3 scripts/hostile.py ./durq-asan

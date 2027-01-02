@@ -83,7 +83,7 @@ Lease deadlines use monotonic time and are never logged. A restart ends every le
 | Model check | The lease protocol with 2 workers, 2 jobs and 2 attempts: all 205 reachable states and 893 transitions, each also run through the real state machine |
 | Property and fuzz tests | Random operations against a naive model; random records, snapshots and directories, mostly with correct checksums; random HTTP requests, framed in different ways |
 | Simulator | The real queue, log and recovery code on a simulated disk and clock |
-| Threads | Real threads sharing commits on the simulated disk, with failures: their histories are checked for linearizability, and their disk calls against the specification |
+| Threads | Real threads sharing commits on the simulated disk, with failures: their histories are checked for linearizability, and their disk calls against the specification. The same runs on fibers in virtual time, where the test's seed picks who goes next, so a failure repeats |
 | Damage test | Every byte of every file in a small log, damaged one at a time; the newest segment cut short or overwritten to its end, with every version of its note |
 | Linearizability | Concurrent HTTP clients of the real server, which is killed under them |
 | Kill test | The real server on a real disk, killed under load |
@@ -145,7 +145,7 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 
 ## Not checked
 
-- Every order of threads. The thread tests and ThreadSanitizer see the orders that happen to occur; only the specification explores all of them, for three or four callers.
+- Every order of threads. On fibers the seed picks an order, switching only between the queue's critical sections, at disk calls and at `Clock.turn`. Real threads and ThreadSanitizer cover the rest, in the orders that happen to occur. Only the specification explores every order, for three or four callers.
 - Damage to bytes that were already durable when a write next to them is torn. We assume a torn write harms only what it was writing.
 - Power loss on physical hardware. The power-cut test loses the guest's page cache, and the drive-cache test rebuilds what a drive that honors flushes may hold. Neither is a real drive. Neither would notice a missing fsync of a directory on ext4, XFS or btrfs, which write a new file's name along with the file; the simulator and `Storage.tla` do.
 - A disk that lies about fsync. Nothing in software can survive that.

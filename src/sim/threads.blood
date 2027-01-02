@@ -1,6 +1,9 @@
 /// The real queue, real threads and the simulated disk. The rest of the simulator is single-threaded
 /// and calls `commit` itself, so this is what exercises `Queue.wait`: who leads, who sleeps, and who
-/// wakes them. Runs are not repeatable. Each records a history that can be checked afterwards.
+/// wakes them. Each run records a history that can be checked afterwards.
+///
+/// On real threads runs are not repeatable. On fibers, in virtual time, the test's seed decides who goes
+/// next at every pause, so a test can be repeated, and orders that real threads rarely take are as likely as any.
 namespace durq.sim
 
 /// One call as its thread saw it. `began` and `ended` come from one counter shared by all threads, so
@@ -39,6 +42,8 @@ pub struct Threads {
     pub failed: bool,
     pub compactions: u64,
     pub commits: u64,
+    /// Whether a caller was still asleep long after everybody should have been done.
+    pub stuck: bool,
 }
 
 pub struct ThreadPlan {
@@ -49,21 +54,54 @@ pub struct ThreadPlan {
     pub plain: bool = false,
     /// Fail an fsync after this many.
     pub fail_after: Option<u64> = .None,
+    /// Have the housekeeping thread do nothing but compact.
+    pub compacting: bool = false,
+    /// Look for callers left asleep, and wake them. Only for virtual time, where waiting costs nothing.
+    pub watch: bool = false,
     pub canary: durq.core.Canary = .None,
 }
 
+/// Where another thread may get its turn.
+pub shareable service Pause {
+    fn pause(r: u64);
+    /// Long enough for everybody else to finish.
+    fn rest();
+}
+
+/// Nothing, a yield, or up to 200 us.
+pub layer ThreadPause(): Pause needs { std.sys.Clock } {
+    fn pause(r: u64) { if r % 4 != 0 { std.sys.Clock.sleep(std.time.nanos(r / 4 % 200000)) } }
+    fn rest() { std.sys.Clock.sleep(std.time.nanos(1000000000)) }
+}
+
+/// Mostly a short while of virtual time, and sometimes long enough for the others to do a lot. Of the fibers that are ready at once, the VM picks the next from the
+/// test's seed.
+pub layer FiberPause(): Pause needs { std.tasks.Tasks } {
+    fn pause(r: u64) { std.tasks.sleep(std.time.millis((if r % 4 == 0 { r / 4 % 4000 } else { r / 4 % 100 }).to_i64())) ?? () }
+    fn rest() { std.tasks.sleep(std.time.nanos(1000000000000)) ?? () }
+}
+
+/// Lets others in between the queue's critical sections.
+pub layer SlowClock(seed: u64): durq.Clock needs { durq.Clock, Pause } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn turn() { Pause.pause(durq.core.mix(seed + 1, count.fetch_add(1, .Relaxed))) }
+    fn mono_now() -> u64 { durq.Clock.mono_now() }
+    fn wall_now() -> i64 { durq.Clock.wall_now() }
+    fn sleep(ns: u64) { durq.Clock.sleep(ns) }
+}
+
 /// Makes each fsync and write take a little while, a different while each time, so that calls pile up.
-pub layer SlowDisk(seed: u64): durq.Disk needs { durq.Disk, std.sys.Clock } {
+pub layer SlowDisk(seed: u64): durq.Disk needs { durq.Disk, Pause } {
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     fn open_append(path: str) -> durq.FileId fails { durq.IoError } { durq.Disk.open_append(path)? }
     fn append(f: durq.FileId, bytes: [u8]) fails { durq.IoError } {
-        pause(durq.core.mix(seed, count.fetch_add(1, .Relaxed)))
+        Pause.pause(durq.core.mix(seed, count.fetch_add(1, .Relaxed)))
         durq.Disk.append(f, bytes)?
     }
     fn sync(f: durq.FileId) fails { durq.IoError } {
-        pause(durq.core.mix(seed, count.fetch_add(1, .Relaxed)))
+        Pause.pause(durq.core.mix(seed, count.fetch_add(1, .Relaxed)))
         durq.Disk.sync(f)?
-        pause(durq.core.mix(seed, count.fetch_add(1, .Relaxed)))
+        Pause.pause(durq.core.mix(seed, count.fetch_add(1, .Relaxed)))
     }
     fn truncate(f: durq.FileId, len: u64) fails { durq.IoError } { durq.Disk.truncate(f, len)? }
     fn close(f: durq.FileId) { durq.Disk.close(f) }
@@ -76,11 +114,6 @@ pub layer SlowDisk(seed: u64): durq.Disk needs { durq.Disk, std.sys.Clock } {
     fn sync_dir(dir: str) fails { durq.IoError } { durq.Disk.sync_dir(dir)? }
     fn boot() -> str { durq.Disk.boot() }
     fn lock(path: str) -> durq.FileId fails { durq.IoError } { durq.Disk.lock(path)? }
-}
-
-/// Nothing, a yield, or up to 200 us.
-priv fn pause(r: u64) needs { std.sys.Clock } {
-    if r % 4 != 0 { std.sys.Clock.sleep(std.time.nanos(r / 4 % 200000)) }
 }
 
 priv fn choose_call(mut r: Rng, plain: bool, held: Vec<durq.core.Token>) -> CallOp {
@@ -123,12 +156,12 @@ priv fn call_queue(q: durq.Queue, op: CallOp) -> Got needs { durq.Disk, durq.Clo
 }
 
 priv fn one_thread(q: durq.Queue, p: ThreadPlan, thread: u64, clock: std.sync.Atomic<u64>) -> Vec<Call>
-    needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random, std.sys.Clock } {
+    needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random, Pause } {
     let r = Rng.of(p.seed, 20, thread)
     let out: Vec<Call> = []
     let held: Vec<durq.core.Token> = []
     for _ in 0..p.calls {
-        pause(r.next())
+        Pause.pause(r.next())
         let op = choose_call(mut r, p.plain, held)
         let began = clock.fetch_add(1, .SeqCst)
         durq.DiskCtl.say("{\"e\":\"call\",\"c\":$thread}")
@@ -146,11 +179,11 @@ priv fn one_thread(q: durq.Queue, p: ThreadPlan, thread: u64, clock: std.sync.At
 }
 
 /// Housekeeping beside the callers: what the server's own thread does, and compactions.
-priv fn meddle(q: durq.Queue, p: ThreadPlan) -> Vec<Call> needs { durq.Disk, durq.Clock, durq.Random, std.sys.Clock } {
+priv fn meddle(q: durq.Queue, p: ThreadPlan) -> Vec<Call> needs { durq.Disk, durq.Clock, durq.Random, Pause } {
     let r = Rng.of(p.seed, 21, 0)
-    for _ in 0..p.calls {
-        pause(r.next())
-        match r.pick(4) {
+    for _ in 0..std.num.max(p.calls, 4) {
+        Pause.pause(r.next())
+        match if p.compacting { 0u64 } else { r.pick(4) } {
             0 => { let _: Result<(), durq.QueueFailed> = try q.compact() },
             1 => { let _: Result<(), durq.QueueFailed> = try q.tick() },
             2 => { let _ = q.gauges() },
@@ -160,16 +193,33 @@ priv fn meddle(q: durq.Queue, p: ThreadPlan) -> Vec<Call> needs { durq.Disk, dur
     []
 }
 
-/// Runs one plan. Returning at all means no caller was left asleep.
-pub fn run_threads(p: ThreadPlan) -> Threads needs { std.tasks.Tasks, std.sys.Clock } fails { durq.IoError, durq.log.Corrupt } {
-    provide { durq.SimDisk(), durq.SimTime(), SlowDisk(p.seed) } {
+/// Long after everybody should be done, sees whether they are. If not, leads commits until they are.
+priv fn watch(q: durq.Queue, left: std.sync.Atomic<u64>, stuck: std.sync.Atomic<bool>) needs { durq.Disk, durq.Clock, durq.Random, Pause } {
+    Pause.rest()
+    if left.load(.SeqCst) > 0 { stuck.store(true, .SeqCst) }
+    while left.load(.SeqCst) > 0 {
+        try { let _ = q.enqueue("wake", [], durq.EnqueueOpts {})? } catch { _ => () }
+        Pause.rest()
+    }
+}
+
+/// Runs one plan. Returning at all means no caller was left asleep, unless `stuck` says so.
+pub fn run_threads(p: ThreadPlan) -> Threads needs { std.tasks.Tasks, Pause } fails { durq.IoError, durq.log.Corrupt } {
+    provide { durq.SimDisk(), durq.SimTime(), SlowDisk(p.seed), SlowClock(p.seed) } {
         let config = durq.Config { canary: p.canary, segment_bytes: if p.plain { 1000000 } else { 400 }, compact_min_bytes: if p.plain { 100000000 } else { 600 } }
         let q = durq.Queue.open(DIR, config)?
         durq.DiskCtl.record()
         if p.fail_after is .Some(n) { durq.DiskCtl.arm(if p.seed % 2 == 0 { durq.Fault.Sync } else { durq.Fault.SyncDropsData }, n) }
         let clock = std.sync.Atomic.new(0u64)
         let crew = p.threads + (if p.plain { 0u64 } else { 1 })
-        let parts = std.tasks.for_n_bounded(crew, crew) { t => if t == p.threads { meddle(q, p) } else { one_thread(q, p, t, clock) } }
+        let (left, stuck) = (std.sync.Atomic.new(crew), std.sync.Atomic.new(false))
+        let all = crew + (if p.watch { 1u64 } else { 0 })
+        let parts = std.tasks.for_n_bounded(all, all) { t =>
+            if t == crew { watch(q, left, stuck); return [] }
+            let out = if t == p.threads { meddle(q, p) } else { one_thread(q, p, t, clock) }
+            left.fetch_sub(1, .SeqCst)
+            move out
+        }
         let calls: Vec<Call> = []
         for part in move parts { for c in move part { calls.push(move c) } }
         let failed = q.failure() is .Some(_)
@@ -177,7 +227,7 @@ pub fn run_threads(p: ThreadPlan) -> Threads needs { std.tasks.Tasks, std.sys.Cl
         q.abandon()
         let events = durq.DiskCtl.events()
         // With a bug planted the log may not open again. The events are what matters then.
-        if !(p.canary is .None) { return Threads { calls: move calls, events: move events, after: [], failed, compactions, commits } }
+        if !(p.canary is .None) { return Threads { calls: move calls, events: move events, after: [], failed, compactions, commits, stuck: stuck.load(.SeqCst) } }
         durq.DiskCtl.crash(p.seed)
         let again = durq.Queue.open(DIR, durq.Config {})?
         let after: Vec<(u64, u32, bool)> = []
@@ -188,6 +238,6 @@ pub fn run_threads(p: ThreadPlan) -> Threads needs { std.tasks.Tasks, std.sys.Cl
             .None
         }
         again.abandon()
-        Threads { calls: move calls, events: move events, after: move after, failed, compactions, commits }
+        Threads { calls: move calls, events: move events, after: move after, failed, compactions, commits, stuck: stuck.load(.SeqCst) }
     }
 }

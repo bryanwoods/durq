@@ -148,10 +148,11 @@ priv fn simulate(a: SimArgs) -> u8
         if a.threads > 0 {
             // Every other run has an fsync fail along the way.
             let fail_after: Option<u64> = if seed % 2 == 1 { .Some(seed / 2 % 12) } else { .None }
-            let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: seed / 2, threads: std.num.min(a.threads, 32), plain: true, fail_after, canary }) catch {
+            let plan = durq.sim.ThreadPlan { seed: seed / 2, threads: std.num.min(a.threads, 32), plain: true, fail_after, canary }
+            let r = provide { durq.sim.ThreadPause } { try { durq.sim.run_threads(plan)? } catch {
                 IoError { op, path, why } => fail Usage { why: "$op $path: $why" },
                 durq.log.Corrupt { file, why } => fail Usage { why: "$file: $why" },
-            }
+            } }
             for l in r.events { say(l)? }
             return 0
         }

@@ -72,6 +72,7 @@ test "a slow commit goes in the bucket for its time" {
 priv layer SlowClock(step: u64): durq.Clock {
     let n: std.sync.Atomic<u64> = std.sync.Atomic.new(7u64)
     fn wall_now() -> i64 { 0 }
+    fn turn() {}
     fn mono_now() -> u64 { n.fetch_add(step, .SeqCst) }
     fn sleep(_ns: u64) {}
 }
@@ -202,6 +203,7 @@ priv layer NapClock(): durq.Clock, Naps {
     let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let t: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     fn wall_now() -> i64 { 0 }
+    fn turn() {}
     fn mono_now() -> u64 { t.load(.SeqCst) }
     fn sleep(ns: u64) { let _ = n.fetch_add(1, .SeqCst); let _ = t.fetch_add(ns, .SeqCst) }
     fn taken() -> (u64, u64) { (n.load(.SeqCst), t.load(.SeqCst)) }

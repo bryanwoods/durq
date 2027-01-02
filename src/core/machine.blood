@@ -57,6 +57,8 @@ pub enum Canary {
     SalvageReissues,
     /// Salvage without saying which jobs are lost.
     SalvageSilent,
+    /// A commit from outside the leader wakes nobody. Only runs with many callers can show it.
+    LeaveAsleep,
 }
 
 pub struct Machine { pub state: State, pub canary: Canary }

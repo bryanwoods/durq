@@ -126,7 +126,7 @@ priv fn history(r: durq.sim.Threads) -> Vec<verify.Call<A>> {
 
 @tag("threads")
 test "calls from many threads are linearizable, and survive power loss" (seed: u64) {
-    provide { std.tasks.PoolTasks, std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host, durq.sim.ThreadPause } {
         let compactions: u64 = 0
         for n in 0..12u64 {
             let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: seed * 100 + n })?
@@ -142,7 +142,7 @@ test "calls from many threads are linearizable, and survive power loss" (seed: u
 /// answered before must still be there after the power goes.
 @tag("threads")
 test "no thread is left waiting when an fsync fails, and no answer is taken back" (seed: u64) {
-    provide { std.tasks.PoolTasks, std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host, durq.sim.ThreadPause } {
         let failures: u64 = 0
         for n in 0..12u64 {
             let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: seed * 100 + n, fail_after: .Some(n) })?
@@ -156,7 +156,7 @@ test "no thread is left waiting when an fsync fails, and no answer is taken back
 /// The checker has to be able to say no. These oracles are wrong, so real histories must not fit them.
 @tag("threads")
 test "histories do not fit a queue that leases twice or forgets keys" {
-    provide { std.tasks.PoolTasks, std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host, durq.sim.ThreadPause } {
         for bug in [Bug.LeaseTwice, Bug.ForgetKey] {
             let caught = false
             for n in 0..20u64 {
@@ -173,7 +173,7 @@ test "histories do not fit a queue that leases twice or forgets keys" {
 @tag("threads")
 @timeout(ms: 60000)
 test "a compaction beside the leader leaves nobody asleep" {
-    provide { std.tasks.PoolTasks, std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host, durq.sim.ThreadPause } {
         for n in 0..1500u64 {
             let _ = durq.sim.run_threads(durq.sim.ThreadPlan { seed: 10000 + n, threads: 3 + n % 6, fail_after: .Some(n % 14) })?
         }
@@ -183,7 +183,7 @@ test "a compaction beside the leader leaves nobody asleep" {
 /// Nothing goes wrong if every caller leads its own commit, except that each then pays for an fsync.
 @tag("threads")
 test "callers share commits" {
-    provide { std.tasks.PoolTasks, std.sys.Host } {
+    provide { std.tasks.PoolTasks, std.sys.Host, durq.sim.ThreadPause } {
         let (calls, commits): (u64, u64) = (0, 0)
         for n in 0..10u64 {
             let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: n, threads: 8, plain: true })?
@@ -191,5 +191,31 @@ test "callers share commits" {
             commits += r.commits
         }
         assert calls == 960 && commits * 2 < calls
+    }
+}
+
+// On fibers the seed decides who goes next at every pause, so a failing seed fails every time.
+
+test "calls in any order the seed picks are linearizable, and nobody is left asleep" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, durq.sim.FiberPause } {
+        for n in 0..6u64 {
+            let fail_after: Option<u64> = if n % 2 == 0 { .None } else { .Some(seed % 12) }
+            let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed: seed * 100 + n, threads: 3 + n % 3, watch: true, fail_after })?
+            assert !r.stuck
+            verify.spec<Oracle, S, A>(Oracle { bug: .None }).linearizable(history(r), .{ name: "fibers" })
+        }
+    }
+}
+
+/// BUGS.md #6 put back. Any later call would wake the sleepers, so each caller makes only one. About one
+/// run in seventy shows it.
+test "callers that a compaction leaves asleep are noticed" {
+    provide { std.tasks.Tasks.Deterministic, durq.sim.FiberPause } {
+        let caught = false
+        for seed in 0..600u64 {
+            let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed, threads: 10, calls: 1, compacting: true, watch: true, canary: .LeaveAsleep })?
+            if r.stuck { caught = true; break }
+        }
+        assert caught
     }
 }

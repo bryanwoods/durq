@@ -108,7 +108,7 @@ Recovery deleted a half-created segment as above, and the directory fsync that s
 
 When a leader finishes, it wakes everyone it settled and one more caller to lead the next batch. If another thread called `Queue.compact` before that caller looked, the compaction settled its record, or failed the queue. It then returned without leading, and nobody woke the callers behind it. They slept until somebody else happened to make a request. No data was lost and no false answer was given.
 
-**Fix:** a commit from outside the leader wakes callers the way a leader does, unless somebody is leading already (`commit_outside` in `src/queue.blood`). On the same 3,000 runs, the old code hung within the first 500 of each half and the new code finished them all. Regression test: "a compaction beside the leader leaves nobody asleep".
+**Fix:** a commit from outside the leader wakes callers the way a leader does, unless somebody is leading already (`commit_outside` in `src/queue.blood`). On the same 3,000 runs, the old code hung within the first 500 of each half and the new code finished them all. Regression tests: "a compaction beside the leader leaves nobody asleep" on real threads, and "callers that a compaction leaves asleep are noticed", which puts the old code back in virtual time and has to catch it.
 
 # Found other ways
 
