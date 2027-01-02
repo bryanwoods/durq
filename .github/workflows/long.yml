@@ -1,0 +1,84 @@
+name: long
+on:
+  schedule:
+    - cron: "17 3 * * 1-6" # nightly: new seeds, larger models
+    - cron: "17 3 * * 0" # weekly: the same, and whether the tests themselves still work
+  workflow_dispatch:
+    inputs:
+      weekly:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  nightly:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: simulator
+            run: |
+              end=$(( $(date +%s) + 3600 ))
+              start=$(( $(date +%s) * 1000 ))
+              while [ "$(date +%s)" -lt "$end" ]; do
+                ./durq sim --seeds "$start:2000"
+                start=$((start + 2000))
+              done
+          - name: specs
+            run: python3 spec/check.py --full
+          - name: traces
+            run: python3 spec/trace.py ./durq --seeds "$(date +%s):1500" --steps 800
+          - name: histories
+            run: python3 scripts/linear.py ./durq --runs 1500 --rounds 12 --seed "$(date +%s)" --keep failures
+          - name: fuzz
+            run: |
+              blood test durq.log.fuzz_tests -k frame -k record -k snapshot --fuzz 600s
+              blood test durq.log.fuzz_tests -k "arbitrary bytes" --release --seeds "$(date +%s):50000"
+              python3 scripts/fuzz_http.py ./durq 200000 "$(date +%s)"
+          - name: threads
+            run: |
+              blood test durq.sim.threads_tests --release --seeds "$(date +%s):400"
+              blood test durq.sim.threads_tests --tsan --seeds 0:40
+              blood build durq.main --asan -o durq-asan
+              python3 scripts/hostile.py ./durq-asan
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+        with:
+          token: ${{ github.token }}
+      - run: ${{ matrix.run }}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: failures-${{ matrix.name }}
+          path: failures/
+  weekly:
+    if: github.event.schedule == '17 3 * * 0' || inputs.weekly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: planted bugs
+            run: ./durq sim --canaries
+          - name: broken servers
+            run: python3 scripts/linear_broken.py
+          - name: power cuts
+            run: scripts/powercut.sh 60 2
+          - name: kills
+            run: scripts/kill9.sh 2000 4
+          - { name: mutants 0, run: python3 scripts/mutate.py --shard 0/4 --jobs 3 }
+          - { name: mutants 1, run: python3 scripts/mutate.py --shard 1/4 --jobs 3 }
+          - { name: mutants 2, run: python3 scripts/mutate.py --shard 2/4 --jobs 3 }
+          - { name: mutants 3, run: python3 scripts/mutate.py --shard 3/4 --jobs 3 }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/blood
+        with:
+          token: ${{ github.token }}
+      - run: ${{ matrix.run }}

@@ -222,7 +222,9 @@ Exclusivity applies to the queue's own state. A worker that is paused past its d
 
 ## Testing
 
-These are tests, not proofs. They show the absence of violations in the executions we ran.
+These are tests, not proofs. They show the absence of violations in the executions we ran. Model checking is exhaustive, but only over a model and only within its bounds.
+
+Every push runs all of the kinds of test below for a few minutes, except power loss. Longer runs, with new seeds and larger models, are scheduled nightly and weekly.
 
 ### Simulation
 
@@ -240,6 +242,26 @@ For 1.0.0 we ran 100,000 seeds of 10,000 steps each:
 
 A run is a pure function of its seed, so a failure can be replayed exactly and reduced to a minimal trace. Simulation found four defects during development, including one in the release candidate that first appeared at seed 49,457. All are fixed, and [BUGS.md](BUGS.md) documents each with its trace.
 
+### Model checking
+
+Four TLA+ specifications, checked with TLC, describe group commit, the log with its snapshots and compaction, leases and keys, and the disk space kept free. A process crash or a power loss may come between any two disk calls, any call may fail, and a failed fsync may discard what it was asked to write. The properties include liveness: every caller is answered, recovery finishes, and every job ends. [spec/README.md](spec/README.md) describes them.
+
+Each specification is also checked with known bugs put back, 33 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
+
+The specifications are tied to the code by traces. The simulator records every disk call, answer and recovered state, and TLC checks that the specifications allow each one. This shows agreement on the runs that were traced, not in general.
+
+### Linearizability
+
+Five concurrent HTTP clients use two queues while the server is killed with `SIGKILL` or stopped with `SIGTERM`, again and again. Every request and answer is recorded, and a checker searches for an order of effects that explains all of them: each request takes effect between being sent and being answered, or not at all if the server died first, and a kill undoes nothing that was acknowledged.
+
+| Histories | Restarts | Answers | Requests cut off | Not linearizable |
+|---:|---:|---:|---:|---:|
+| 110 | 1,000 | 71,812 | 5,000 | 0 |
+
+The checker rejected all 250 histories in which one answer had been altered, and all eight servers built with a bug.
+
+The same property is checked inside the process: real threads call the queue on the simulated disk, with compactions and failing fsyncs beside them, and then the power is cut. These tests found a second defect. A compaction requested by a program that embeds the library could leave its waiting threads asleep; the server was not affected ([BUGS.md](BUGS.md), number 6).
+
 ### Fault injection on the real server
 
 | Test | Iterations | Lost acknowledged jobs | Duplicated keyed enqueues |
@@ -252,8 +274,11 @@ After each restart the test reconciles every job against what clients were told,
 ### Other checks
 
 - **Lease protocol:** exhaustive exploration of 2 workers, 2 jobs and 2 attempts. All 205 reachable states are safe, and the implementation agrees with the model on all 893 transitions.
-- **Group commit:** exhaustive exploration of a model of three concurrent callers. In all 3,781 states, no caller is acknowledged early or left waiting. This checks a model, not the code.
 - **Corruption:** every byte of a small log is damaged in turn. Each case is refused, harmless, or within the exception described above.
+- **Arbitrary bytes:** records, snapshots and whole directories are altered at random, usually with their checksums made right again. Recovery must refuse them or produce a queue that works and is the same when opened twice.
+- **HTTP:** random requests go to two servers, plainly to one and chunked, split or pipelined to the other. Answers and state must match, and a refused request must change nothing.
+- **Upgrades:** directories written by three earlier versions open with the same jobs, attempts, keys and counts.
+- **Mutation testing:** the core, log and queue code is changed in one small way at a time, and some test must notice. Mutants that change nothing observable are listed, with reasons, in `scripts/mutants.txt`.
 - **Concurrency and memory safety:** no reports from ThreadSanitizer under 32 concurrent clients, or from AddressSanitizer under malformed and truncated requests.
 
 ### What was not tested
@@ -262,7 +287,7 @@ After each restart the test reconciles every job against what clients were told,
 - Filesystems other than APFS and, under power loss, ext4.
 - Long-running production load. The longest continuous run is 90 seconds.
 
-The simulator is single-threaded and does not cover the HTTP layer or races between threads. [DESIGN.md](DESIGN.md) lists the invariants and the methodology, including how we checked that the simulator detects known faults.
+[DESIGN.md](DESIGN.md) lists the invariants and the methodology, including how we checked that the simulator detects known faults.
 
 ## Performance
 
@@ -301,7 +326,7 @@ Each HTTP figure comes from a 4-second run with the clients on the same machine.
 
 ## HTTP API
 
-Request and response bodies are JSON. Payloads are base64, up to 1 MiB decoded. Defaults are in parentheses.
+Request and response bodies are JSON. Payloads are base64, up to 1 MiB decoded. Defaults are in parentheses. Queue names are percent-encoded and may hold anything but a slash.
 
 | Request | Body | Success |
 |---|---|---|

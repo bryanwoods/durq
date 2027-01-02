@@ -15,10 +15,12 @@ Filling the disk would fail the queue and leave recovery no space to work in. So
 - the log's growth until the next compaction, which comes early when space is short
 - that compaction's snapshot, next to the old one
 - one oversized batch, as when every lease runs out together
-- recovery's copy of the last segment
+- recovery's copies of the last segment and, if files it replaces are still there, of the snapshot
 - a fixed reserve
 
 It adds up to about 3.5 times the live data just after a compaction. A compaction never starts unless it fits.
+
+One case is not covered. If the fsync of the directory fails after old files were removed, a power loss can bring those files back, into space the filesystem had reported free. Recovery may then lack room, and the queue does not start until some is freed. No job is lost.
 
 ## Keys
 
@@ -48,20 +50,25 @@ Lease deadlines use monotonic time and are never logged. A restart ends every le
 
 | Level | What runs |
 |---|---|
+| Specifications | Four TLA+ specifications of commits, storage, leases and disk space, checked with TLC: [spec/README.md](spec/README.md) |
+| Traces | What the real code does in the simulator, compared with those specifications |
 | Model check | The lease protocol with 2 workers, 2 jobs and 2 attempts: all 205 reachable states and 893 transitions, each also run through the real state machine |
-| Property test | Random operations against the state machine and a naive model, with restarts that rebuild state from records |
+| Property and fuzz tests | Random operations against a naive model; random records, snapshots and directories, mostly with correct checksums; random HTTP requests, framed in different ways |
 | Simulator | The real queue, log and recovery code on a simulated disk and clock |
-| Hand-off model | Three callers sharing commits, in every order their steps can take: 3,781 states. It is a model of `Queue.wait`, not the code itself |
+| Threads | Real threads sharing commits on the simulated disk, with failures: their histories are checked for linearizability, and their disk calls against the specification |
 | Damage test | Every byte of every file in a small log, damaged one at a time |
+| Linearizability | Concurrent HTTP clients of the real server, which is killed under them |
 | Kill test | The real server on a real disk, killed under load |
 | Power-cut test | The real server in a virtual Linux machine on ext4, with the whole machine killed under load |
 | Hostile clients | Malformed, mutated, reset and stalled requests against the real server |
+| Upgrades | Directories written by earlier versions |
+| Mutation testing | Small changes to the core, log and queue code, each of which some check above must notice |
 
 ### The simulator
 
 `Disk`, `Clock` and `Random` are Blood services. Production provides the real ones and the simulator provides fakes. The queue code is the same, down to the commit step. Everything runs on one thread, and one seed decides everything, so a seed always gives the same run.
 
-The simulated disk is harsher than most real ones. On power loss each file keeps a random part of its unsynced writes, possibly ending in garbage, and each unsynced create, rename or delete survives or not on its own. A failed fsync can silently drop data while the page cache keeps showing it.
+The simulated disk is harsher than most real ones. On power loss each file keeps a random part of its unsynced writes, possibly ending in garbage, and each unsynced create, rename or delete survives or not on its own. A failed fsync can silently drop data, or changes to the directory, while reads keep showing them.
 
 After every step the queue's answer is compared with the model's. After every crash the recovered state must equal the model's state after exactly the records that survived, and those must include everything acknowledged. Recovery then runs again and must change nothing.
 
@@ -80,26 +87,29 @@ After every step the queue's answer is compared with the model's. After every cr
 
 ### Planted bugs
 
-A simulator that finds nothing proves nothing, so `durq sim --canaries` plants eleven known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
+A simulator that finds nothing proves nothing, so `durq sim --canaries` plants thirteen known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
 
 Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways.
 
 | Planted bug | Seeds that caught it | Broke, judging by answers only |
 |---|---|---|
 | Answer before the fsync | 199 | I1 |
-| Don't fsync the directory after creating a segment | 189 | I1 |
-| Don't fsync the directory after renaming a snapshot | 67 | I1 |
-| Retry a failed fsync and carry on | 128 | I1 |
+| Don't fsync the directory after creating a segment | 192 | I1 |
+| Don't fsync the directory after renaming a snapshot | 62 | I1 |
+| Retry a failed fsync and carry on | 114 | I1 |
 | Accept a stale ack | 200 | I2 |
 | Don't log leases | 200 | I1, I4 |
-| Skip damage in the middle of the log | 144 | I7 |
+| Skip damage in the middle of the log | 134 | I7 |
 | Time leases by the wall clock | 200 | I1, I2, I3, I4, I5 |
-| Truncate the tail in place after a failed fsync | 124 | I1 |
-| Keep no room free on the disk | 32 | I1, I9 |
-| Trust a bad tail even when later batches follow it | 143 | I7 |
+| Truncate the tail in place after a failed fsync | 123 | I1 |
+| Keep no room free on the disk | 31 | I1, I9 |
+| Trust a bad tail even when later batches follow it | 122 | I7 |
+| Trust a snapshot's name after a failed directory fsync | 15 | I1 |
+| Delete a half-created segment before reading the one behind it | 80 | I7 |
 
 ## Not checked
 
-- Threads. The simulator is single-threaded, so races are left to `scripts/hammer.py` under ThreadSanitizer, the hand-off model and the kill test.
+- Every order of threads. The thread tests and ThreadSanitizer see the orders that happen to occur; only the specification explores all of them, for three or four callers.
+- Damage to bytes that were already durable when a write next to them is torn. We assume a torn write harms only what it was writing.
 - Power loss on physical hardware. The power-cut test loses the guest's page cache, but not the cache inside a real drive.
 - A disk that lies about fsync. Nothing in software can survive that.

@@ -83,6 +83,7 @@ A test taking `(seed: u64, mut t: std.Tape)` shrinks on failure and prints a `bt
 - The 2 ms batching window is off by default. Once the leader wakes callers directly, batches fill during the previous fsync
   anyway, and a lone client no longer waits for nothing.
 - `dedupe_key`, reserved in the spec, is implemented.
+- Blood 0.0.30. Every check was run again after the upgrade.
 
 ## Known limits
 
