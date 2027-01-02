@@ -222,3 +222,32 @@ test "a record is durable after its commit and not before" {
         assert durq.EnqueueOpts {}.max_attempts == 5
     }
 }
+
+priv fn settled(q: durq.Queue) -> bool { let g = q.gauges(); q.is_durable(g.records + 1) ?? false }
+
+test "every blocking call waits for the disk" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config {})?
+        defer q.abandon()
+        for _ in 0..3u64 {
+            let _ = q.enqueue("q", [], durq.EnqueueOpts { max_attempts: 1 })?
+            assert settled(q)
+        }
+        for l in q.lease("q", 3, 1000000000)? {
+            assert settled(q)
+            q.extend(l.token, 1000)?
+            assert settled(q)
+            q.nack(l.token, .Some(0))?
+            assert settled(q)
+        }
+        // All three are dead, and only as many as asked for are listed.
+        assert q.dead("q", 0, 2)?.len() == 2 && q.dead("q", 2, 2)?.len() == 1 && q.dead("q", 0, 0)?.len() == 0
+        q.revive(1, 1)?
+        assert settled(q)
+        q.drop_job(2)?
+        assert settled(q)
+        let l = q.lease("q", 1, 1000000000)?
+        q.ack(l[0].token)?
+        assert settled(q) && q.gauges().records == 3 + 3 + 3 + 1 + 1 + 1 + 1
+    }
+}

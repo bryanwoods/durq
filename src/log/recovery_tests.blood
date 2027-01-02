@@ -312,3 +312,18 @@ test "a batch right after one bad byte shows damage" {
         assert opens()? is .Err(_)
     }
 }
+
+/// BUGS.md #3. A batch marker that reached the disk without its records must go too. Otherwise the
+/// segment looks used, and the next one gets its name.
+test "a marker left alone by a crash is trimmed" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        add([1u8])?
+        let path = "/q/${durq.log.segment_name(1)}"
+        let good = durq.Disk.read_all(path)?
+        let bytes = good.clone()
+        durq.log.mark(mut bytes, bytes.len(), 2)
+        replace(path, bytes)?
+        assert opens()? == .Ok(1)
+        assert durq.Disk.read_all(path)? == good
+    }
+}

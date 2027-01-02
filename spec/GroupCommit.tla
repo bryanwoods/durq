@@ -22,13 +22,13 @@ VARIABLES
   acked,    \* the last record acknowledged to anybody
   outside,  \* a commit by somebody who does not lead, by `Queue.compact` or `Queue.commit`: "no", "writes" or "wrote"
   outsides, \* how often that has happened
-  heir,     \* the caller woken to lead next, until it has looked; or Nobody
+  heir,     \* the caller woken to lead next, until it has looked. A set of one, or Nobody
   leading, failed, up, faults, crashes
 
 vars == <<at, lsn, staged, taken, durable, cache, stable, clean, acked, leading, failed, up, faults, crashes, outside, outsides, heir>>
 log == <<staged, taken, durable, cache, stable, clean, acked>>
 turn == <<outside, outsides, heir>>
-Nobody == "nobody"
+Nobody == {}
 
 Init ==
   /\ at = [c \in Callers |-> "out"] /\ lsn = [c \in Callers |-> 0]
@@ -48,11 +48,11 @@ Submit(c) ==
 \* Who is woken when `c` stops: everyone settled, and one more to lead next.
 Parked == {k \in Callers : at[k] = "parked"}
 Settled == {k \in Parked : lsn[k] <= durable \/ (failed /\ Bug # "FailureWakesNobody")}
-Heirs == IF Parked = Settled \/ Bug = "NoHeir" \/ (failed /\ Bug = "FailureWakesNobody") THEN {Nobody} ELSE Parked \ Settled
-Wake(c, to, h) == [k \in Callers |-> IF k = c THEN to ELSE IF k \in Settled \/ k = h THEN "woken" ELSE at[k]]
+Heirs == IF Parked = Settled \/ Bug = "NoHeir" \/ (failed /\ Bug = "FailureWakesNobody") THEN {Nobody} ELSE {{k} : k \in Parked \ Settled}
+Wake(c, to, h) == [k \in Callers |-> IF k \in c THEN to ELSE IF k \in Settled \cup h THEN "woken" ELSE at[k]]
 Leave(c) ==
   /\ lsn' = [lsn EXCEPT ![c] = 0] /\ at' = [at EXCEPT ![c] = "out"]
-  /\ heir' = (IF heir = c THEN Nobody ELSE heir)
+  /\ heir' = (IF c \in heir THEN Nobody ELSE heir)
 Tell(c) == Leave(c) /\ acked' = Max(acked, lsn[c])
 
 \* The top of the loop in `wait`.
@@ -65,7 +65,7 @@ Enter(c) ==
      \/ /\ lsn[c] > durable /\ ~failed /\ leading
         /\ IF Bug = "AnswerEarly" THEN Tell(c)
            ELSE /\ at' = [at EXCEPT ![c] = IF Bug = "Barging" THEN "blocked" ELSE "parked"] /\ UNCHANGED <<lsn, acked>>
-                /\ heir' = (IF heir = c THEN Nobody ELSE heir)
+                /\ heir' = (IF c \in heir THEN Nobody ELSE heir)
         /\ UNCHANGED leading
   /\ UNCHANGED <<staged, taken, durable, cache, stable, clean, failed, up, faults, crashes, outside, outsides>>
 
@@ -125,7 +125,7 @@ Fail(c) ==
 \* The end of `lead`: wake everyone this commit settled, and one more to lead the next.
 HandOff(c) ==
   /\ up /\ at[c] = "wrote" /\ leading' = FALSE
-  /\ \E h \in Heirs : at' = Wake(c, "woken", h) /\ heir' = h
+  /\ \E h \in Heirs : at' = Wake({c}, "woken", h) /\ heir' = h
   /\ UNCHANGED <<lsn, log, failed, up, faults, crashes, outside, outsides>>
 
 \* A failed queue never recovers, so the server must stop and let itself be restarted.
