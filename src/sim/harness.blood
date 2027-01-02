@@ -763,7 +763,9 @@ priv fn squeeze(mut c: Run) -> Option<u64> needs { durq.Disk, durq.DiskCtl } {
         let n = (durq.Disk.read_all("$DIR/${durq.log.snapshot_name(l)}") ?? []).len()
         if l == base { snap = n } else { old += n }
     }
-    // A record of the boot and a header go with the copies.
+    // A crash may have left the last segment without all of its header, which recovery puts back.
+    tail = std.num.max(tail, durq.log.SEGMENT_HEAD)
+    // A record of each boot goes with the copies, and a second crash makes it two.
     let least = if old > 0 && durq.log.rebooted(DIR) { tail + 64 - std.num.min(tail + 64, old) } else if old > 0 { std.num.max(tail, snap) + 64 } else { tail + 64 }
     let left = least + durq.core.mix(c.hash, 7) % RESERVE
     durq.DiskCtl.restore(move here)

@@ -113,7 +113,7 @@ def request():
             body["by_ms"] = number([1, 1000])
         if kind == "retry":
             body = dict(attempts=number([1, 2]))
-    raw = json.dumps(body, ensure_ascii=rng.random() < 0.5).encode()
+    raw = whole = json.dumps(body, ensure_ascii=rng.random() < 0.5).encode()
     roll = rng.random()
     if roll < 0.04:
         raw = bytearray(raw)
@@ -121,7 +121,21 @@ def request():
         raw = bytes(raw)
     elif roll < 0.06:
         raw = raw[:rng.randrange(len(raw))]
+    # A broken name or number may leave a short time, or the default one, which then depends on the clock.
+    field = {"lease": "lease_ms", "nack": "retry_ms"}.get(kind)
+    if field and raw != whole and (not raw or timed(raw, field)):
+        raw = whole
     return "POST", path, raw
+
+
+def timed(raw, field):
+    try:
+        got = json.loads(raw)
+        return not isinstance(got, dict) or got.get(field) != 0 and not got.get(field, 1) >= 3_000_000
+    except TypeError:
+        return False
+    except ValueError:
+        return False
 
 
 def view(p):
