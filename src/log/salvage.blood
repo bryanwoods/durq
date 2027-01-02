@@ -99,7 +99,7 @@ priv fn finish(mut k: Book, id: u64) {
 /// Applies a record that is where it should be, whatever is missing before it.
 priv fn follow(mut k: Book, r: durq.core.Record) {
     let (id, attempt, phase): (u64, u32, durq.core.Phase) = match r {
-        .Enqueue { id, .. } | .Ack { id, .. } | .Drop { id, .. } | .Revive { id, .. } if id == 0 || id >= LIMIT => return,
+        .Enqueue { id, .. } | .Ack { id, .. } | .Finish { id, .. } | .Drop { id, .. } | .Revive { id, .. } if id == 0 || id >= LIMIT => return,
         .Enqueue { id, queue, payload, run_at, max_attempts, key } => {
             if k.unsure { k.first_id = id; k.unsure = false }
             take(mut k, durq.core.Job {
@@ -107,7 +107,8 @@ priv fn follow(mut k: Book, r: durq.core.Record) {
             }, true, 0)
             return
         },
-        .Ack { id, .. } => {
+        // Finished jobs are not remembered in the new queue.
+        .Ack { id, .. } | .Finish { id, .. } => {
             if k.jobs.get_view(id) is .Some(j) { let q = j.queue.clone(); let n = k.done.lookup(q) ?? 0; k.done.insert(move q, n + 1) }
             finish(mut k, id)
             return
@@ -179,7 +180,7 @@ priv fn step_over(b: [u8], from: u64, stop: u64, counted: bool) -> Option<Vec<Pi
 /// Whether what starts at `s` could be a frame, before the work of checking it.
 priv fn plausible(b: [u8], s: u64, stop: u64) -> bool {
     let len = std.bytes.load_u32_le(b, s).to_u64()
-    len > 0 && len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_JOB_KEYED
+    len > 0 && len <= stop - s - FRAME_HEAD && b[s + FRAME_HEAD] > 0 && b[s + FRAME_HEAD] <= T_SNAP_FINISHED
 }
 
 priv fn holds_frame(b: [u8], from: u64, stop: u64) -> bool {

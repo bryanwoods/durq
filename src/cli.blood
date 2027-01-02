@@ -12,6 +12,8 @@ priv enum Args {
         @cli.Command(default: "4194304", value_name: "N", help: "never compact a log smaller than this") compact_min_bytes: u64,
         @cli.Command(default: "1073741824", value_name: "N", help: "refuse new jobs past this much live data") max_live_bytes: u64,
         @cli.Command(default: "16777216", value_name: "N", help: "disk space to leave free on top of what recovery needs") reserve_bytes: u64,
+        @cli.Command(default: "600000", value_name: "MS", help: "recognize repeated requests about a finished job for this long (0 = never)") remember_ms: u64,
+        @cli.Command(default: "100000", value_name: "N", help: "and for no more than this many finished jobs") remember_jobs: u64,
     },
     /// Add one job directly to a queue directory. The server must not be running on it.
     Enqueue {
@@ -67,8 +69,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let args: Args = try { cli.try_parse_env_as<Args>("durq", "")? } catch { u => return cli.report(u) }
         try {
             match args {
-                .Serve { dir, port, workers, segment_bytes, compact_min_bytes, max_live_bytes, reserve_bytes } =>
-                    serve(dir, port, workers, Config { segment_bytes, compact_min_bytes, max_live_bytes, reserve_bytes })?,
+                .Serve { dir, port, workers, segment_bytes, compact_min_bytes, max_live_bytes, reserve_bytes, remember_ms, remember_jobs } =>
+                    serve(dir, port, workers, Config {
+                        segment_bytes, compact_min_bytes, max_live_bytes, reserve_bytes, remember_ns: ms_to_ns(remember_ms), remember_jobs,
+                    })?,
                 .Enqueue { dir, queue, max_attempts, key, payload } => add(dir, queue, max_attempts, key, payload)?,
                 .Bench { dir, batch, seconds, bytes } => bench(dir, batch, seconds, bytes)?,
                 .Inspect { dir, records } => inspect(dir, records)?,

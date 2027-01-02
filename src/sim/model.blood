@@ -17,18 +17,26 @@ pub struct Entry {
     pub deadline: u64,
 }
 
+/// A finished job that is remembered. `key` is empty once a new job has taken it.
+pub struct Past { pub id: u64, pub queue: str, pub key: str, pub attempt: u32, pub at: i64 }
+
 pub struct Model {
     /// Every job not yet completed, by ascending id.
     pub all: Vec<Entry>,
     /// Jobs ever created.
     pub count: u64,
     pub done: Map<str, u64>,
+    /// Oldest first.
+    pub past: Vec<Past>,
+    /// How long finished jobs are remembered, and how many.
+    pub keep_ns: u64,
+    pub keep_jobs: u64,
     /// Changes still allowed. Each one matches a log record, so replaying with `fuel` set to the
     /// number of records that survived a crash stops exactly where the log does.
     pub fuel: u64,
 }
 
-pub fn Model.new() -> Model { Model { all: [], count: 0, done: Map.new(), fuel: std.u64.MAX } }
+pub fn Model.new() -> Model { Model { all: [], count: 0, done: Map.new(), past: [], keep_ns: 0, keep_jobs: 0, fuel: std.u64.MAX } }
 
 /// Where job `id` is, unless it is done or never existed.
 pub fn Model.find(m: Model, id: u64) -> Option<u64> {
@@ -63,12 +71,22 @@ pub fn Model.expire(mut m: Model, now: durq.core.Now) {
 }
 
 pub fn Model.enqueue(mut m: Model, queue: str, payload: [u8], run_at: i64, max_attempts: u32) -> u64 {
-    m.enqueue_once(queue, "", payload, run_at, max_attempts)
+    m.enqueue_once(queue, "", payload, run_at, max_attempts, 0)
 }
 
-pub fn Model.enqueue_once(mut m: Model, queue: str, key: str, payload: [u8], run_at: i64, max_attempts: u32) -> u64 {
-    if !key.is_empty() { for e in m.all { if e.queue == queue && e.key == key { return e.id } } }
+pub fn Model.enqueue_once(mut m: Model, queue: str, key: str, payload: [u8], run_at: i64, max_attempts: u32, wall: i64) -> u64 {
+    let taken: Option<u64> = .None
+    if !key.is_empty() {
+        for e in m.all { if e.queue == queue && e.key == key { return e.id } }
+        for i in 0..m.past.len() {
+            if m.past[i].queue == queue && m.past[i].key == key {
+                if wall - m.past[i].at < m.keep_ns.to_i64() { return m.past[i].id }
+                taken = .Some(i)
+            }
+        }
+    }
     if !spend(mut m) { return 0 }
+    if taken is .Some(i) { m.past[i].key = "" }
     m.count += 1
     m.all.push(Entry {
         id: m.count, queue: queue.clone(), key: key.clone(), payload: payload.to_vec(), run_at, attempt: 0, max_attempts,
@@ -107,15 +125,22 @@ priv fn held(m: Model, t: durq.core.Token) -> Option<u64> {
 
 pub fn Model.ack(mut m: Model, t: durq.core.Token, now: durq.core.Now) -> bool {
     m.expire(now)
+    for p in m.past { if p.id == t.id && p.attempt == t.attempt { return true } }
     let .Some(i) = held(m, t) else { return false }
     if !spend(mut m) { return false }
     let e = m.all.remove(i) ?? return false
     m.done.insert(e.queue.clone(), m.done_in(e.queue) + 1)
+    m.past.push(Past { id: e.id, queue: e.queue.clone(), key: e.key.clone(), attempt: t.attempt, at: now.wall })
+    let keep = if m.keep_ns == 0 { 0 } else { m.keep_jobs }
+    while m.past.len() > keep || (m.past.len() > 1 && now.wall - m.past[0].at >= m.keep_ns.to_i64()) {
+        let _ = m.past.remove(0) ?? return true
+    }
     true
 }
 
 pub fn Model.nack(mut m: Model, t: durq.core.Token, retry_in: Option<u64>, now: durq.core.Now) -> bool {
     m.expire(now)
+    if m.find(t.id) is .Some(i) { if m.all[i].attempt == t.attempt && !(m.all[i].fate is .Leased) { return true } }
     let .Some(i) = held(m, t) else { return false }
     if !spend(mut m) { return false }
     let wait = match retry_in {
@@ -133,9 +158,15 @@ pub fn Model.extend(mut m: Model, t: durq.core.Token, by: u64, now: durq.core.No
     true
 }
 
-pub fn Model.revive(mut m: Model, id: u64, attempts: u32, now: durq.core.Now) -> bool {
+pub fn Model.revive(mut m: Model, id: u64, attempts: u32, seen: Option<u32>, now: durq.core.Now) -> bool {
     m.expire(now)
+    if seen is .Some(a) { for p in m.past { if p.id == id && p.attempt > a { return true } } }
     let .Some(i) = m.find(id) else { return false }
+    if seen is .Some(a) {
+        let waits = m.all[i].fate is .Ready
+        if m.all[i].attempt > a || (m.all[i].attempt == a && waits) { return true }
+        if m.all[i].attempt < a { return false }
+    }
     if !(m.all[i].fate is .Dead) || !spend(mut m) { return false }
     m.all[i].fate = .Ready
     m.all[i].run_at = now.wall
@@ -186,6 +217,15 @@ pub fn Model.diff_job(m: Model, s: durq.core.State, id: u64) -> Option<str> {
 pub fn Model.diff(m: Model, s: durq.core.State) -> Option<str> {
     if s.next_id != m.count + 1 { return .Some("next id is ${s.next_id}, but the model has made ${m.count} jobs") }
     for e in m.all { if m.diff_job(s, e.id) is .Some(why) { return .Some(why.clone()) } }
+    let past = s.all_finished()
+    for i in 0..past.len() {
+        if i >= m.past.len() { return .Some("job ${past[i].id} is remembered, and the model forgot it") }
+        let p = m.past[i]
+        if p.id != past[i].id || p.attempt != past[i].attempt || p.at != past[i].at || p.key != past[i].key || (!p.key.is_empty() && p.queue != past[i].queue) {
+            return .Some("finished job ${past[i].id} is remembered where the model has ${p.id}")
+        }
+    }
+    if m.past.len() > past.len() { return .Some("finished job ${m.past[past.len()].id} is forgotten, and the model remembers it") }
     if m.all.len() != s.jobs.len() { return .Some("the state holds ${s.jobs.len()} jobs, the model ${m.all.len()}") }
     .None
 }

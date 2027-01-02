@@ -2,7 +2,7 @@
 namespace durq.sim.threads_tests
 
 @derive(Eq, Hash, Copy)
-priv enum Is { Ready, Leased, Dead }
+priv enum Is { Ready, Leased, Dead, Done }
 @derive(Eq, Hash, Copy)
 priv struct J { priv id: u64, priv key: u64, priv is: Is, priv attempt: u32, priv max: u32 }
 
@@ -53,19 +53,21 @@ priv fn result(mut s: S, m: Oracle, op: durq.sim.CallOp) -> durq.sim.Got {
             .Nothing
         },
         .Ack { id, attempt } => {
+            if at(s, id) is .Some(i) { if s.jobs[i].is is .Done && s.jobs[i].attempt == attempt { return .Ok } }
             let .Some(i) = holds(s, id, attempt) else { return .Refused }
-            s.jobs.remove(i) ?? return .Refused
+            s.jobs[i].is = .Done
             s.done += 1
             .Ok
         },
         .Nack { id, attempt } => {
+            if at(s, id) is .Some(i) { if s.jobs[i].attempt == attempt && s.jobs[i].is is .Ready | .Dead { return .Ok } }
             let .Some(i) = holds(s, id, attempt) else { return .Refused }
             s.jobs[i].is = if attempt >= s.jobs[i].max { .Dead } else { .Ready }
             .Ok
         },
         .Drop { id } => {
             let .Some(i) = at(s, id) else { return .Refused }
-            if s.jobs[i].is is .Leased { return .Refused }
+            if s.jobs[i].is is .Leased | .Done { return .Refused }
             s.jobs.remove(i) ?? return .Refused
             .Ok
         },
@@ -78,7 +80,7 @@ priv fn result(mut s: S, m: Oracle, op: durq.sim.CallOp) -> durq.sim.Got {
         },
         .Stats => {
             let (ready, leased, dead): (u64, u64, u64) = (0, 0, 0)
-            for j in s.jobs { match j.is { .Ready => ready += 1, .Leased => leased += 1, .Dead => dead += 1 } }
+            for j in s.jobs { match j.is { .Ready => ready += 1, .Leased => leased += 1, .Dead => dead += 1, .Done => {} } }
             .Counts { ready, leased, dead, done: s.done }
         },
     }
@@ -96,7 +98,7 @@ impl verify.Model<S, A> for Oracle {
             },
             // The restart ended every lease; a job on its last attempt is dead.
             .Found { all } => {
-                let have = [(j.id, j.attempt, j.is is .Dead || (j.is is .Leased && j.attempt >= j.max)) for j in n.jobs]
+                let have = [(j.id, j.attempt, j.is is .Dead || (j.is is .Leased && j.attempt >= j.max)) for j in n.jobs if !(j.is is .Done)]
                 if have == all { .Some(move n) } else { .None }
             },
         }

@@ -28,7 +28,7 @@ priv enum Op {
     Ack { t: durq.core.Token },
     Nack { t: durq.core.Token, retry_ns: Option<u64> },
     Extend { t: durq.core.Token, by_ns: u64 },
-    Revive { id: u64, attempts: u32 },
+    Revive { id: u64, attempts: u32, seen: Option<u32> },
     Drop { id: u64 },
     Sweep,
 }
@@ -37,7 +37,7 @@ priv enum Op {
 priv enum Answer { Id { id: u64 }, Leased { tokens: Vec<durq.core.Token> }, Accepted, Stale, Full }
 
 /// A caller that has not been answered, because its records are not durable yet.
-priv struct Waiting { priv lsn: u64, priv worker: u64, priv tokens: Vec<durq.core.Token>, priv acked: Option<u64> }
+priv struct Waiting { priv lsn: u64, priv worker: u64, priv tokens: Vec<durq.core.Token>, priv acked: Option<durq.core.Token> }
 
 /// Why the process stopped.
 priv enum Down { Finished, Crash { seed: u64 }, CrashTwice { seed: u64, after: u64 }, Rot { seed: u64 }, Restart }
@@ -63,7 +63,8 @@ priv struct Run {
     priv issued: u64,
     priv waiting: Vec<Waiting>,
     priv held: Vec<Vec<durq.core.Token>>,
-    priv acks: Map<u64, u64>,
+    /// The attempt that was told it finished each job.
+    priv acks: Map<u64, u32>,
     /// The disk's change count when the queue failed, and how many more actions to try on it.
     priv failed: Option<(u64, u64)>,
     priv cut_seed: u64,
@@ -104,6 +105,7 @@ priv fn config(c: Run) -> durq.Config {
     durq.Config {
         segment_bytes: c.climate.segment_bytes, compact_min_bytes: c.climate.compact_min_bytes,
         batch_ns: 0, canary: c.canary, reserve_bytes: RESERVE, max_live_bytes: std.u64.MAX,
+        remember_ns: c.climate.keep_ns, remember_jobs: c.climate.keep_jobs,
     }
 }
 
@@ -117,7 +119,7 @@ priv fn op_json(op: Op) -> str {
         .Ack { t } => "\"op\":\"ack\",\"id\":${t.id},\"attempt\":${t.attempt}",
         .Nack { t, .. } => "\"op\":\"nack\",\"id\":${t.id},\"attempt\":${t.attempt}",
         .Extend { t, by_ns } => "\"op\":\"extend\",\"id\":${t.id},\"attempt\":${t.attempt},\"by\":$by_ns",
-        .Revive { id, attempts } => "\"op\":\"revive\",\"id\":$id,\"more\":$attempts",
+        .Revive { id, attempts, seen } => "\"op\":\"revive\",\"id\":$id,\"more\":$attempts,\"seen\":${match seen { .Some(a) => a.to_i64(), .None => -1 }}",
         .Drop { id } => "\"op\":\"drop\",\"id\":$id",
         .Sweep => "\"op\":\"sweep\"",
     }
@@ -136,12 +138,12 @@ priv fn answer_json(a: Answer) -> str {
 
 priv fn ask_model(mut m: Model, op: Op, now: durq.core.Now) -> Answer {
     match op {
-        .Enqueue { queue, key, payload, run_at, max_attempts } => .Id(m.enqueue_once(queue, key, payload, run_at, max_attempts)),
+        .Enqueue { queue, key, payload, run_at, max_attempts } => .Id(m.enqueue_once(queue, key, payload, run_at, max_attempts, now.wall)),
         .Lease { queue, max, lease_ns } => .Leased(m.lease(queue, max, lease_ns, now)),
         .Ack { t } => if m.ack(t, now) { .Accepted } else { .Stale },
         .Nack { t, retry_ns } => if m.nack(t, retry_ns, now) { .Accepted } else { .Stale },
         .Extend { t, by_ns } => if m.extend(t, by_ns, now) { .Accepted } else { .Stale },
-        .Revive { id, attempts } => if m.revive(id, attempts, now) { .Accepted } else { .Stale },
+        .Revive { id, attempts, seen } => if m.revive(id, attempts, seen, now) { .Accepted } else { .Stale },
         .Drop { id } => if m.drop_job(id, now) { .Accepted } else { .Stale },
         .Sweep => { m.expire(now); .Accepted },
     }
@@ -167,7 +169,7 @@ priv fn ask_queue(mut c: Run, q: durq.Queue, op: Op) -> Option<(Answer, u64)> ne
             .Ack { t } => { let p = q.submit_ack(t)?; .Some((Answer.Accepted, p.lsn)) },
             .Nack { t, retry_ns } => { let p = q.submit_nack(t, retry_ns)?; .Some((Answer.Accepted, p.lsn)) },
             .Extend { t, by_ns } => { let p = q.submit_extend(t, by_ns)?; .Some((Answer.Accepted, p.lsn)) },
-            .Revive { id, attempts } => { let p = q.submit_revive(id, attempts)?; .Some((Answer.Accepted, p.lsn)) },
+            .Revive { id, attempts, seen } => { let p = q.submit_revive(id, attempts, seen)?; .Some((Answer.Accepted, p.lsn)) },
             .Drop { id } => { let p = q.submit_drop(id)?; .Some((Answer.Accepted, p.lsn)) },
             .Sweep => { q.sync_note(); .Some((Answer.Accepted, q.submit_sweep()?)) },
         }
@@ -229,12 +231,14 @@ priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { dur
     if c.recording {
         let next: u64 = 0
         let waits: Vec<str> = []
+        let kept: Vec<str> = []
         let _ = q.audit { s, n =>
             next = n
+            for f in s.all_finished() { kept.push("${f.id}") }
             for e in c.head.all { if s.jobs.get_view(e.id) is .Some(j) && j.phase is .Ready { waits.push("[${e.id},${j.run_at}]") } }
             .None
         }
-        durq.DiskCtl.say("{\"e\":\"op\",${op_json(op)},${answer_json(got)},\"mono\":${now.mono},\"wall\":${now.wall},\"lsn\":$lsn,\"next\":$next,\"waits\":[${std.text.join(waits, ",")}]}")
+        durq.DiskCtl.say("{\"e\":\"op\",${op_json(op)},${answer_json(got)},\"mono\":${now.mono},\"wall\":${now.wall},\"lsn\":$lsn,\"next\":$next,\"waits\":[${std.text.join(waits, ",")}],\"kept\":[${std.text.join(kept, ",")}]}")
     }
     if !(op is .Enqueue { .. }) { c.head.expire(now) }
     if got is .Leased(tokens) { check_leases(mut c, tokens) }
@@ -253,7 +257,7 @@ priv fn perform(mut c: Run, q: durq.Queue, move op: Op, worker: u64) needs { dur
             stir(mut c, 1)
             let t = match op { .Ack { t } => t, .Nack { t, .. } => t, .Extend { t, .. } => t, .Revive { id, .. } => durq.core.Token { id, attempt: 0 }, .Drop { id } => durq.core.Token { id, attempt: 0 }, _ => durq.core.Token { id: 1, attempt: 0 } }
             touched.push(t)
-            if op is .Ack { .. } { waiter.acked = .Some(t.id) }
+            if op is .Ack { .. } { waiter.acked = .Some(t) }
         },
         .Stale | .Full => stir(mut c, 2),
     }
@@ -285,11 +289,11 @@ priv fn release(mut c: Run, q: durq.Queue) needs { durq.DiskCtl } {
             if c.held[w.worker].len() >= 16 { let _ = c.held[w.worker].remove(0) ?? durq.core.Token { id: 0, attempt: 0 } }
             c.held[w.worker].push(t)
         }
-        if w.acked is .Some(id) {
-            let n = (c.acks.lookup(id) ?? 0) + 1
-            c.acks.insert(id, n)
-            c.tally.completed += 1
-            if n > 1 { violate(mut c, "I2", "job $id was completed $n times") }
+        if w.acked is .Some(t) {
+            match c.acks.lookup(t.id) {
+                .None => { c.acks.insert(t.id, t.attempt); c.tally.completed += 1 },
+                .Some(a) => if a != t.attempt { violate(mut c, "I2", "job ${t.id} was completed by attempts $a and ${t.attempt}") },
+            }
         }
     }
     c.waiting = move still
@@ -376,10 +380,13 @@ priv fn live(mut c: Run, q: durq.Queue) -> Down
                 let t = choose(c, worker, pick)
                 perform(mut c, q, .Extend { t, by_ns: by_s * SECOND }, worker)
             },
-            .Revive { pick, attempts } => {
+            .Revive { pick, attempts, seen } => {
                 let dead = [e.id for e in c.head.all if e.fate is .Dead]
                 let id = if dead.len() > 0 && pick % 8 != 0 { dead[pick / 8 % dead.len()] } else { 1 + pick / 8 % (c.head.count + 1) }
-                perform(mut c, q, .Revive { id, attempts }, 0)
+                let last = match c.head.find(id) { .Some(i) => c.head.all[i].attempt, .None => 1u32 }
+                // None, the attempt it is at, or the one before, as from somebody who asks again.
+                let seen: Option<u32> = match seen { 0 => .None, 1 => .Some(last - std.num.min(last, 1)), _ => .Some(last) }
+                perform(mut c, q, .Revive { id, attempts, seen }, 0)
             },
             .Drop { pick } => {
                 let id = if c.head.all.len() > 0 { c.head.all[pick % c.head.all.len()].id } else { 1 }
@@ -820,6 +827,9 @@ pub fn run_with(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, look_inside
             disk_end: 1, disk_clean: true, flipped: 0, violation: .None, hash: seed, look_inside, tracing, recording, trace: [],
             tally: Tally.zero(),
         }
+        c.base.keep_ns = c.climate.keep_ns
+        c.base.keep_jobs = c.climate.keep_jobs
+        c.head = c.base.clone()
         let next = reopen(mut c)
         while move next is .Some(q) {
             let how = live(mut c, q)

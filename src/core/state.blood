@@ -16,7 +16,7 @@ pub enum Phase { Ready, Leased, Dead }
 pub struct Job {
     pub id: u64,
     pub queue: str,
-    /// Names the job within its queue while it exists; empty for none.
+    /// Names the job within its queue while it exists or is remembered; empty for none.
     pub key: str,
     pub payload: Vec<u8>,
     /// Wall-clock nanoseconds since the epoch.
@@ -28,6 +28,19 @@ pub struct Job {
     pub deadline: u64,
 }
 
+/// A finished job, kept for a while so that a repeated ack or enqueue is recognized.
+@derive(Eq)
+pub struct Finished {
+    pub id: u64,
+    /// The attempt that finished it.
+    pub attempt: u32,
+    /// When, in wall-clock nanoseconds since the epoch.
+    pub at: i64,
+    /// Both empty unless the key still names this job.
+    pub queue: str,
+    pub key: str,
+}
+
 @derive(Copy, Eq, Show)
 pub struct Token { pub id: u64, pub attempt: u32 }
 
@@ -35,7 +48,11 @@ pub struct Token { pub id: u64, pub attempt: u32 }
 pub enum Record {
     Enqueue { id: u64, queue: str, payload: Vec<u8>, run_at: i64, max_attempts: u32, key: str },
     Lease { id: u64, attempt: u32 },
+    /// The job is finished, and nothing will remember it.
     Ack { id: u64, attempt: u32 },
+    /// The job is finished and remembered. Then the `forget` jobs finished longest ago are forgotten. Saying so
+    /// here makes replay forget the same ones, whatever the time and the settings are by then.
+    Finish { id: u64, attempt: u32, at: i64, forget: u16 },
     Nack { id: u64, attempt: u32, run_at: i64 },
     Dead { id: u64, attempt: u32 },
     /// A dead job gets `attempts` more. Attempt numbers carry on, so old tokens stay stale.
@@ -65,23 +82,103 @@ pub struct State {
     pub jobs: Map<u64, Job>,
     pub next_id: u64,
     pub lanes: Map<str, Lane>,
-    /// About how many bytes a snapshot of the live jobs would take.
+    /// About how many bytes a snapshot of the live jobs and the remembered ones would take.
     pub live_bytes: u64,
+    priv finished: Map<u64, (u64, Finished)>,
+    /// The jobs in `finished`, in the order they were finished.
+    priv order: std.BTreeMap<u64, u64>,
+    priv next_order: u64,
     priv expiries: std.BTreeMap<Expiry, bool>,
     priv keys: Map<str, u64>,
 }
 
 pub fn State.new() -> State {
-    State { jobs: Map.new(), next_id: 1, lanes: Map.new(), live_bytes: 0, expiries: std.BTreeMap.new(), keys: Map.new() }
+    State { jobs: Map.new(), next_id: 1, lanes: Map.new(), live_bytes: 0, finished: Map.new(), order: std.BTreeMap.new(), next_order: 0, expiries: std.BTreeMap.new(), keys: Map.new() }
 }
 
 priv fn job_bytes(j: Job) -> u64 { 64 + j.queue.len() + j.key.len() + j.payload.len() }
 
+/// Never more than the job took, so finishing one never needs more room than it gives back.
+priv fn finished_bytes(f: Finished) -> u64 { 40 + f.queue.len() + f.key.len() }
+
 /// The length keeps queue "a" with key "bc" apart from queue "ab" with key "c".
 priv fn key_name(queue: str, key: str) -> str { "${queue.len()}:$queue$key" }
 
-/// The job `key` names in `queue`, if it still exists.
+/// The job `key` names in `queue`, if it exists or is remembered.
 pub fn State.keyed(s: State, queue: str, key: str) -> Option<u64> { s.keys.lookup(key_name(queue, key)) }
+
+/// The attempt that finished job `id` and when, if that is remembered.
+pub fn State.finish_of(s: State, id: u64) -> Option<(u32, i64)> {
+    match s.finished.get_view(id) { .Some(e) => .Some((e.1.attempt, e.1.at)), .None => .None }
+}
+
+/// How many finished jobs are remembered.
+pub fn State.remembered(s: State) -> u64 { s.finished.len() }
+
+/// Every remembered job, in the order they were finished.
+pub fn State.all_finished(s: State) -> Vec<Finished> {
+    let out: Vec<Finished> = []
+    s.order.for_each_range(.Unbounded, .Unbounded) { _, id => if s.finished.get_view(id) is .Some(e) { out.push(e.1.clone()) } }
+    out
+}
+
+/// How many of the jobs finished longest ago to forget so that at most `most` are left and the first of them
+/// was finished after `since`. Never more than `limit`.
+pub fn State.stale(s: State, since: i64, most: u64, limit: u64) -> u64 {
+    let (n, left): (u64, u64) = (0, s.finished.len())
+    let .Some(first) = s.order.first_key_value_cloned() else { return 0 }
+    let at = first.0
+    while n < limit && left > 0 {
+        // Nothing is ever taken from the middle, so they are numbered one after another.
+        let .Some(id) = s.order.get_cloned(at) else { break }
+        let old = match s.finish_of(id) { .Some(f) => f.1 <= since, .None => true }
+        if left <= most && !old { break }
+        n += 1
+        left -= 1
+        at += 1
+    }
+    n
+}
+
+/// Remembers a finished job, for `Finish` and for loading a snapshot.
+pub fn State.remember(mut s: State, move f: Finished) fails { BadRecord } {
+    if f.attempt == 0 || s.jobs.contains(f.id) || s.finished.contains(f.id) || (f.key.is_empty() && !f.queue.is_empty()) { fail BadRecord { id: f.id } }
+    if !f.key.is_empty() {
+        let name = key_name(f.queue, f.key)
+        if s.keys.contains(name) { fail BadRecord { id: f.id } }
+        s.keys.insert(move name, f.id)
+    }
+    s.live_bytes += finished_bytes(f)
+    s.order.insert(s.next_order, f.id)
+    let (id, n) = (f.id, s.next_order)
+    s.finished.insert(id, (n, move f))
+    s.next_order += 1
+}
+
+priv fn forget_oldest(mut s: State, n: u64) {
+    for _ in 0..n {
+        let .Some(e) = s.order.first_key_value_cloned() else { return }
+        let _ = s.order.remove(e.0)
+        if s.finished.remove(e.1) is .Some(x) {
+            s.live_bytes -= finished_bytes(x.1)
+            if !x.1.key.is_empty() { let _ = s.keys.remove(key_name(x.1.queue, x.1.key)) }
+        }
+    }
+}
+
+/// Takes the key from the finished job that has it, if one does.
+priv fn release_key(mut s: State, name: str) {
+    let .Some(id) = s.keys.lookup(name) else { return }
+    if !s.finished.contains(id) { return }
+    let _ = s.keys.remove(name)
+    let freed: u64 = 0
+    let _ = s.finished.modify(id) { mut e =>
+        freed = e.1.queue.len() + e.1.key.len()
+        e.1.queue = ""
+        e.1.key = ""
+    }
+    s.live_bytes -= freed
+}
 
 priv fn lane_at(mut s: State, queue: str) -> u64 {
     match s.lanes.index_of_opt(queue) {
@@ -160,6 +257,8 @@ pub fn State.apply(mut s: State, r: Record) fails { BadRecord } {
     match r {
         .Enqueue { id, queue, payload, run_at, max_attempts, key } => {
             if id < s.next_id || id >= MAX_COUNT { fail BadRecord { id } }
+            // Written only if the job that has the key is finished and its time was up.
+            if !key.is_empty() { release_key(mut s, key_name(queue, key)) }
             s.adopt(Job {
                 id, queue: queue.clone(), key: key.clone(), payload: payload.clone(), run_at, attempt: 0,
                 max_attempts, phase: .Ready, deadline: 0,
@@ -178,6 +277,18 @@ pub fn State.apply(mut s: State, r: Record) fails { BadRecord } {
                 let i = lane_at(mut s, queue)
                 s.lanes.with_value_mut(i) { mut l => l.stats.done += 1 }
             }
+        },
+        .Finish { id, attempt, at, forget: n } => {
+            if !s.holds(Token { id, attempt }) || n.to_u64() > s.finished.len() + 1 { fail BadRecord { id } }
+            let .Some(j) = s.jobs.get_view(id) else { fail BadRecord { id } }
+            let key = j.key.clone()
+            let named = if key.is_empty() { "" } else { j.queue.clone() }
+            if forget(mut s, id) is .Some(queue) {
+                let i = lane_at(mut s, queue)
+                s.lanes.with_value_mut(i) { mut l => l.stats.done += 1 }
+            }
+            s.remember(Finished { id, attempt, at, queue: move named, key: move key })?
+            forget_oldest(mut s, n.to_u64())
         },
         .Nack { id, attempt, run_at } => {
             let .Some(j) = s.jobs.get_view(id) else { fail BadRecord { id } }

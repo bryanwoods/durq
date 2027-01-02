@@ -23,7 +23,7 @@ def crc32c(data):
     return c ^ 0xFFFFFFFF
 
 
-RECORDS = {1: "enqueue", 2: "lease", 3: "ack", 4: "nack", 5: "dead", 6: "enqueue", 7: "revive", 8: "drop"}
+RECORDS = {1: "enqueue", 2: "lease", 3: "ack", 4: "nack", 5: "dead", 6: "enqueue", 7: "revive", 8: "drop", 10: "ack"}
 
 
 def frames(data, at=0):
@@ -85,6 +85,9 @@ def snapshot(data):
             m = struct.unpack_from("<I", b, at)[0]
             key = b[at + 8 + m:].decode() if kind == 19 else ""
             jobs[ident] = dict(phase=("ready", "leased", "dead")[phase], attempt=attempt, max=limit, q=b[29:29 + n].decode(), key=key)
+        elif kind == 20:
+            ident, attempt, _, n = struct.unpack_from("<QIqI", b)
+            jobs[ident] = dict(phase="done", attempt=attempt, max=0, q=b[24:24 + n].decode(), key=b[28 + n:].decode())
     return lsn, jobs
 
 
@@ -197,7 +200,7 @@ def leases_trace(events):
             if now and here != now:
                 out.append(dict(e="pass", mono=here[0] - now[0], wall=here[1] - now[1]))
             now = here
-            line = dict(e="op", op=e["op"], ok=e["ok"], pend=e["next"] - durable, waits={i: w(r) - here[1] for i, r in e["waits"]})
+            line = dict(e="op", op=e["op"], ok=e["ok"], pend=e["next"] - durable, waits={i: w(r) - here[1] for i, r in e["waits"]}, kept=e["kept"])
             if e["op"] == "enqueue":
                 line.update(q=queues[e["q"]], key=keys(e["key"]), max=e["max"], wait=w(e["run_at"]) - here[1], got=e["got"])
                 jobs = max(jobs, e["got"])
@@ -206,7 +209,7 @@ def leases_trace(events):
                             got=[dict(id=i, attempt=a) for i, a in e["got"]])
                 deadline.update({i: e["mono"] + e["for"] for i, _ in e["got"]})
             elif e["op"] != "sweep":
-                line.update({f: e[f] for f in ("id", "attempt", "more") if f in e})
+                line.update({f: e[f] for f in ("id", "attempt", "more", "seen") if f in e})
                 jobs = max(jobs, e["id"])
                 if e["op"] == "extend" and e["ok"]:
                     old = deadline[e["id"]]
@@ -226,7 +229,7 @@ def leases_trace(events):
         elif e["e"] == "opened":
             lsn, found = snapshot(bytes.fromhex(e["image"]))
             if stopped:
-                out.append(dict(e="crash", keep=lsn - durable, jobs={i: dict(j, q=queues[j["q"]], key=keys(j["key"])) for i, j in found.items()}))
+                out.append(dict(e="crash", keep=lsn - durable, jobs={i: dict(j, q=queues.get(j["q"], 0), key=keys(j["key"])) for i, j in found.items()}))
             durable, stopped = lsn, False
     return out, jobs
 
@@ -250,7 +253,7 @@ def rejected(module, traces, constants, invariants, where):
 
 STORAGE = dict(MaxRecords=10**6, MaxBatch=1, SegItems=10**6, MaxCrashes=10**6, MaxFaults=10**6, MaxCompactions=10**6, MaxRot=0, Bug='"none"')
 LEASES = dict(Queues="{1, 2}", Keys="{0}", MaxAttempts=1, MaxRevives=0, LeaseTimes="{1}", Delays="{0}", Jumps="{}", MaxCrashes=0,
-              MaxPend=0, MaxTries=10**6, Floor="<- FarPast", CanExtend="TRUE", Bug='"none"')
+              MaxPend=0, MaxTries=10**6, Floor="<- FarPast", CanExtend="TRUE", Forgets="TRUE", Bug='"none"')
 
 
 COMMIT = dict(Callers="{0, 1, 2, 3}", MaxFaults=1, MaxCrashes=0, MaxOutside=0, Relative="FALSE", Bug='"none"')
@@ -286,7 +289,8 @@ def threads_part(durq, seeds, canary):
 # Planted bugs that show in what the code does to a healthy disk. The others need damage or a full disk,
 # which traces leave out; Storage.tla and Space.tla cover those.
 CANARIES = ["ack-before-sync", "no-segment-dir-sync", "no-snapshot-dir-sync", "retry-failed-sync", "accept-stale-ack",
-            "no-lease-records", "wall-clock-leases", "trust-page-cache", "trust-snapshot-name", "note-before-sync"]
+            "no-lease-records", "wall-clock-leases", "trust-page-cache", "trust-snapshot-name", "note-before-sync",
+            "ack-any-attempt", "revive-again", "snapshot-forgets"]
 
 
 # The ones that real threads can run into.
@@ -304,7 +308,7 @@ def part(durq, seeds, steps, canary):
     work = [leases_trace(r) for r in runs]
     for module, traces, constants, invariants in [
         ("TraceStorage", disk, STORAGE, "NothingLost RefusesOnlyDamage"),
-        ("TraceLeases", [t for t, _ in work], dict(LEASES, Jobs="{" + ", ".join(map(str, range(1, max(n for _, n in work) + 1))) + "}"), "RecordsFit TokensUnique Exclusive AttemptsBounded NothingLost NothingReturns"),
+        ("TraceLeases", [t for t, _ in work], dict(LEASES, Jobs="{" + ", ".join(map(str, range(1, max(n for _, n in work) + 1))) + "}"), "RecordsFit TokensUnique Exclusive AttemptsBounded NothingLost NothingReturns Remembers RevivedOnce KeysUnique"),
     ]:
         with tempfile.TemporaryDirectory() as tmp:
             bad, broke, out = rejected(module, traces, constants, invariants, tmp)

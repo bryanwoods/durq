@@ -17,11 +17,13 @@ pub const T_REVIVE: u8 = 7
 pub const T_DROP: u8 = 8
 /// Starts every batch. It is not a record and takes no LSN.
 pub const T_BATCH: u8 = 9
+pub const T_FINISH: u8 = 10
 /// Snapshot-only frames.
 pub const T_SNAP_HEAD: u8 = 16
 pub const T_SNAP_DONE: u8 = 17
 pub const T_SNAP_JOB: u8 = 18
 pub const T_SNAP_JOB_KEYED: u8 = 19
+pub const T_SNAP_FINISHED: u8 = 20
 
 /// The bytes don't form what they should.
 @derive(Copy, Eq, Show)
@@ -61,6 +63,13 @@ pub fn encode(mut out: Vec<u8>, r: durq.core.Record) {
         },
         .Lease { id, attempt } => short(mut out, T_LEASE, id, attempt),
         .Ack { id, attempt } => short(mut out, T_ACK, id, attempt),
+        .Finish { id, attempt, at: when, forget } => {
+            let at = short(mut out, T_FINISH, id, attempt)
+            out.push_u64_le(when.to_u64())
+            out.push((forget % 256).to_u8())
+            out.push((forget / 256).to_u8())
+            at
+        },
         .Nack { id, attempt, run_at } => {
             let at = short(mut out, T_NACK, id, attempt)
             out.push_u64_le(run_at.to_u64())
@@ -179,6 +188,13 @@ pub fn decode(b: [u8], f: Frame) -> durq.core.Record fails { Torn } {
         },
         T_LEASE => durq.core.Record.Lease { id, attempt: r.u32(b)? },
         T_ACK => durq.core.Record.Ack { id, attempt: r.u32(b)? },
+        T_FINISH => {
+            let attempt = r.u32(b)?
+            let at = r.u64(b)?.to_i64()
+            if r.end - r.at < 2 { fail Torn { at: r.at } }
+            r.at += 2
+            durq.core.Record.Finish { id, attempt, at, forget: b[r.at - 2].to_u16() + b[r.at - 1].to_u16() * 256 }
+        },
         T_NACK => {
             let attempt = r.u32(b)?
             durq.core.Record.Nack { id, attempt, run_at: r.u64(b)?.to_i64() }

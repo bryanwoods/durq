@@ -2,7 +2,10 @@
 /// It ends with a CRC over everything before it.
 namespace durq.log
 
-pub fn encode_snapshot(s: durq.core.State, lsn: u64) -> Vec<u8> {
+pub fn encode_snapshot(s: durq.core.State, lsn: u64) -> Vec<u8> { snapshot_of(s, lsn, true) }
+
+/// Leaving out the finished jobs is a planted bug.
+pub fn snapshot_of(s: durq.core.State, lsn: u64, finished: bool) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(s.live_bytes + 256)
     let head = begin(mut out, T_SNAP_HEAD)
     out.push_u64_le(lsn)
@@ -33,6 +36,16 @@ pub fn encode_snapshot(s: durq.core.State, lsn: u64) -> Vec<u8> {
         put_bytes(mut out, std.bytes.of_str(j.queue))
         put_bytes(mut out, j.payload)
         if !j.key.is_empty() { put_bytes(mut out, std.bytes.of_str(j.key)) }
+        seal(mut out, at)
+    }
+    for f in s.all_finished() {
+        if !finished { break }
+        let at = begin(mut out, T_SNAP_FINISHED)
+        out.push_u64_le(f.id)
+        out.push_u32_le(f.attempt)
+        out.push_u64_le(f.at.to_u64())
+        put_bytes(mut out, std.bytes.of_str(f.queue))
+        put_bytes(mut out, std.bytes.of_str(f.key))
         seal(mut out, at)
     }
     let crc = std.hash.crc32c(out)
@@ -70,6 +83,14 @@ pub fn decode_snapshot(b: [u8], lsn: u64) -> durq.core.State fails { Torn } {
                 s.adopt(move job) catch { _ => fail Torn { at } }
                 at = f.end
                 continue
+            },
+            T_SNAP_FINISHED => {
+                let (id, attempt) = (r.u64(body)?, r.u32(body)?)
+                let when = r.u64(body)?.to_i64()
+                let queue = r.text(body)?
+                let key = r.text(body)?
+                if id >= next_id { fail Torn { at } }
+                s.remember(durq.core.Finished { id, attempt, at: when, queue, key }) catch { _ => fail Torn { at } }
             },
             _ => fail Torn { at },
         }

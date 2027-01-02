@@ -1,6 +1,6 @@
 namespace durq.log.salvage_tests
 
-priv fn small() -> durq.Config { durq.Config { segment_bytes: 300, compact_min_bytes: 1000000, batch_ns: 0 } }
+priv fn small() -> durq.Config { durq.Config { segment_bytes: 320, compact_min_bytes: 1000000, batch_ns: 0 } }
 
 /// A snapshot with two jobs, then a batch of three jobs, a batch that leases and acks, and one more job.
 priv fn fill(payload: [u8]) needs { durq.Disk, durq.DiskCtl, durq.Clock, durq.Random } fails { durq.IoError, durq.log.Corrupt, durq.core.Reject, durq.QueueFailed } {
@@ -153,7 +153,7 @@ test "a token from before the damage is never given out again" {
 test "a key added again means that its first job was finished" {
     provide { durq.SimDisk(), durq.SimTime() } {
         {
-            let q = durq.Queue.open("/q", small())?
+            let q = durq.Queue.open("/q", durq.Config { remember_jobs: 0, ..small() })?
             defer q.abandon()
             let opts = durq.EnqueueOpts { run_at: .Some(0), dedupe_key: .Some("k") }
             let _ = q.enqueue("a", [1u8], opts)?

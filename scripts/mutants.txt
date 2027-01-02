@@ -121,3 +121,18 @@ ebd5df39  src/log/salvage.blood  let (stop, next): (u64, Option<u64>) = match ne
 # Where the tests let another thread in. Does nothing in production.
 669551d0  src/queue.blood  Clock.turn()
 669551d0.2  src/queue.blood  Clock.turn()
+
+# A start value that is never used: without a key the time is not looked at, and the entry is always there.
+16caf1a3  src/core/machine.blood  m.enqueue_once(queue, "", payload, run_at, max_attempts, 1, mut log)?.0
+6df08392  src/core/state.blood  let freed: u64 = 1
+
+# Only the order of these numbers matters, not where they start.
+3bf07d86  src/core/state.blood  State { jobs: Map.new(), next_id: 1, lanes: Map.new(), live_bytes: 0, finished: Map.new(), order: std.BTreeMap.new(), next_order: 1, expiries: std.BTreeMap.new(), keys: Map.new() }
+
+# The next lookup finds nothing and ends the loop, and every number in the order has its job.
+9405faf4  src/core/state.blood  while n < limit && left >= 0 {
+f1a62236  src/core/state.blood  let old = match s.finish_of(id) { .Some(f) => f.1 <= since, .None => false }
+
+# The same number either way: at the edge both branches give the same result, or one a nanosecond from the end of time.
+6a55a11c  src/core/machine.blood  if m.remember_ns >= std.i64.MAX.to_u64() || wall < std.i64.MIN + m.remember_ns.to_i64() { std.i64.MIN } else { wall - m.remember_ns.to_i64() }
+b0d09138  src/core/machine.blood  if m.remember_ns > std.i64.MAX.to_u64() || wall <= std.i64.MIN + m.remember_ns.to_i64() { std.i64.MIN } else { wall - m.remember_ns.to_i64() }

@@ -1,0 +1,106 @@
+{
+ "keys": true,
+ "finished": {
+  "id": 4,
+  "attempt": 1
+ },
+ "queues": {
+  "mail": {
+   "stats": {
+    "ready": 8,
+    "leased": 0,
+    "dead": 0,
+    "done": 3
+   },
+   "dead": [],
+   "ready": [
+    {
+     "id": 9,
+     "attempt": 2,
+     "payload": "BwD/BwD/BwD/BwD/BwD/BwD/BwD/"
+    },
+    {
+     "id": 7,
+     "attempt": 1,
+     "payload": "BQD/BQD/BQD/BQD/BQD/"
+    },
+    {
+     "id": 10,
+     "attempt": 1,
+     "payload": "CAD/CAD/CAD/CAD/CAD/CAD/CAD/CAD/"
+    },
+    {
+     "id": 5,
+     "attempt": 2,
+     "payload": "AwD/AwD/AwD/"
+    },
+    {
+     "id": 8,
+     "attempt": 2,
+     "payload": "BgD/BgD/BgD/BgD/BgD/BgD/"
+    },
+    {
+     "id": 3,
+     "attempt": 2,
+     "payload": "AQD/"
+    },
+    {
+     "id": 6,
+     "attempt": 2,
+     "payload": "BAD/BAD/BAD/BAD/"
+    }
+   ]
+  },
+  "a%3Ab%20%C3%A9": {
+   "stats": {
+    "ready": 9,
+    "leased": 0,
+    "dead": 0,
+    "done": 2
+   },
+   "dead": [],
+   "ready": [
+    {
+     "id": 21,
+     "attempt": 2,
+     "payload": "BwD/BwD/BwD/BwD/BwD/BwD/BwD/"
+    },
+    {
+     "id": 16,
+     "attempt": 1,
+     "payload": "AgD/AgD/"
+    },
+    {
+     "id": 19,
+     "attempt": 1,
+     "payload": "BQD/BQD/BQD/BQD/BQD/"
+    },
+    {
+     "id": 22,
+     "attempt": 1,
+     "payload": "CAD/CAD/CAD/CAD/CAD/CAD/CAD/CAD/"
+    },
+    {
+     "id": 17,
+     "attempt": 2,
+     "payload": "AwD/AwD/AwD/"
+    },
+    {
+     "id": 20,
+     "attempt": 2,
+     "payload": "BgD/BgD/BgD/BgD/BgD/BgD/"
+    },
+    {
+     "id": 15,
+     "attempt": 2,
+     "payload": "AQD/"
+    },
+    {
+     "id": 18,
+     "attempt": 2,
+     "payload": "BAD/BAD/BAD/BAD/"
+    }
+   ]
+  }
+ }
+}

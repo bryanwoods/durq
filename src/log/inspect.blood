@@ -80,6 +80,7 @@ pub fn describe(r: durq.core.Record) -> str {
         },
         .Lease { id, attempt } => "lease   job $id attempt $attempt",
         .Ack { id, attempt } => "ack     job $id attempt $attempt",
+        .Finish { id, attempt, at, forget } => "finish  job $id attempt $attempt, at $at, and forget $forget",
         .Nack { id, attempt, run_at } => "nack    job $id attempt $attempt, run_at $run_at",
         .Dead { id, attempt } => "dead    job $id attempt $attempt",
         .Revive { id, attempts, run_at } => "revive  job $id for $attempts more attempts, run_at $run_at",

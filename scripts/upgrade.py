@@ -50,7 +50,10 @@ def contents(binary, data):
 def make(binary, name, compacted):
     target = FIXTURES / f"{name}-{'compacted' if compacted else 'log'}"
     shutil.rmtree(target, ignore_errors=True)
-    s = Server(binary, target / "q", "--segment-bytes", "900", "--compact-min-bytes", "1200" if compacted else "1000000")
+    # Remembering all the finished jobs below would put off the compaction.
+    flags = subprocess.run([binary, "serve", "--help"], capture_output=True, text=True).stdout
+    few = ["--remember-jobs", "30"] if compacted and "--remember-jobs" in flags else []
+    s = Server(binary, target / "q", "--segment-bytes", "900", "--compact-min-bytes", "1200" if compacted else "1000000", *few)
     keys = s.call("/queues/probe/jobs", dict(payload="", key="k"))[1] == s.call("/queues/probe/jobs", dict(payload="", key="k"))[1]
     for q in QUEUES:
         for n in range(10):
@@ -68,17 +71,34 @@ def make(binary, name, compacted):
             assert s.call(f"/jobs/{dead[0]['id']}/retry", dict(attempts=2))[0] == 204
             last = s.call(f"/queues/{q}/jobs", dict(payload="Z29uZQ=="))[1]["id"]
             assert s.call(f"/jobs/{last}", method="DELETE")[0] == 204
-    for _ in range(150 if compacted else 0):
-        s.call("/queues/probe/jobs", dict(payload="", run_at_ms=0))
-        for j in s.call("/queues/probe/lease", dict(max=9))[1]["jobs"]:
-            s.call(f"/jobs/{j['id']}/ack", dict(attempt=j["attempt"]))
+    snaps = lambda: sorted((target / "q").glob("*.snap"))
+
+    def churn(most, enough=lambda: False):
+        for _ in range(most):
+            if enough():
+                return
+            s.call("/queues/probe/jobs", dict(payload="", run_at_ms=0))
+            for j in s.call("/queues/probe/lease", dict(max=9))[1]["jobs"]:
+                s.call(f"/jobs/{j['id']}/ack", dict(attempt=j["attempt"]))
+
+    churn(150 if compacted else 0)
+    # An ack that newer versions recognize when it is repeated, from the snapshot if there is one.
+    j = s.call(f"/queues/{QUEUES[0]}/lease", dict(max=1))[1]["jobs"]
+    last = dict(id=j[0]["id"], attempt=j[0]["attempt"]) if j else None
+    before = snaps()
+    if last:
+        s.call(f"/jobs/{last['id']}/ack", dict(attempt=last["attempt"]))
+        last = last if s.call(f"/jobs/{last['id']}/ack", dict(attempt=last["attempt"]))[0] == 204 else None
+    if last and compacted:
+        churn(25, lambda: snaps() != before)
+        assert snaps() != before and s.call(f"/jobs/{last['id']}/ack", dict(attempt=last["attempt"]))[0] == 204
     s.kill()
     assert compacted == any((target / "q").glob("*.snap"))
     with tempfile.TemporaryDirectory() as tmp:
         shutil.copytree(target / "q", tmp + "/q")
         found = contents(binary, tmp + "/q")
     (target / "q" / "lock").unlink(missing_ok=True)
-    (target / "expected.json").write_text(json.dumps(dict(keys=keys, queues=found), indent=1) + "\n")
+    (target / "expected.json").write_text(json.dumps(dict(keys=keys, finished=last, queues=found), indent=1) + "\n")
     print(target.name, sorted(p.name for p in (target / "q").iterdir()), {q: v["stats"] for q, v in found.items()})
 
 
@@ -91,6 +111,11 @@ def check(binary, fixture):
         # Then use it: finish what was there, compact, and open it again.
         shutil.copytree(fixture / "q", tmp + "/q")
         s = Server(binary, tmp + "/q", "--segment-bytes", "900", "--compact-min-bytes", "1500")
+        if want.get("finished"):
+            j = want["finished"]
+            for attempt, right in ((j["attempt"], 204), (j["attempt"] + 1, 409)):
+                status, _ = s.call(f"/jobs/{j['id']}/ack", dict(attempt=attempt))
+                assert status == right, f"{fixture.name}: a repeated ack answered {status}"
         for q in QUEUES:
             if want["keys"]:
                 status, _ = s.call(f"/queues/{q}/jobs", dict(payload="", key="key 5"))

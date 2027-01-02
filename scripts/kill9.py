@@ -15,6 +15,8 @@ unsure = set()     # ids whose ack was sent but never answered
 unsure_new = 0     # enqueues sent but never answered
 leases = set()     # every (id, attempt) handed out
 seen = set()       # unconfirmed enqueues that later turned up
+acks = {}          # job -> attempt, for acks sent but never answered
+last = None        # the last ack that was confirmed
 keys = {}          # key -> payload, for enqueues sent but never answered
 owner = {}         # payload -> the one job id that may carry it
 problems = []
@@ -60,7 +62,7 @@ def took(jobs):
 
 
 def load(stop, r):
-    global unsure_new
+    global unsure_new, last
     c = Client()
     held = []
     sent = None
@@ -94,7 +96,7 @@ def load(stop, r):
                 held = out["jobs"]
             else:
                 j = held.pop()
-                sent = ("ack", j["id"])
+                sent = ("ack", j["id"], j["attempt"])
                 status, _ = c.call(f"/jobs/{j['id']}/ack", {"attempt": j["attempt"]})
                 sent = None
                 with lock:
@@ -102,6 +104,7 @@ def load(stop, r):
                         problem(f"ack of a held lease answered {status}")
                         return
                     done.add(j["id"])
+                    last = (j["id"], j["attempt"])
                     counts["ack"] += 1
                     log("acked", j["id"])
     except (OSError, http.client.HTTPException, ValueError):
@@ -111,6 +114,7 @@ def load(stop, r):
                 keys[sent[1][:20]] = sent[1]
             if sent and sent[0] == "ack":
                 unsure.add(sent[1])
+                acks[sent[1]] = sent[2]
 
 
 def start():
@@ -135,19 +139,28 @@ def check_counts(c):
 
 
 def retry(c):
-    """Sends every unanswered enqueue again. Each must end up as exactly one job."""
+    """Sends every unanswered request again. Each enqueue must end up as exactly one job, also if that job is
+    finished by now, and each ack tells whether the first one got through."""
     global unsure_new
     for key, payload in list(keys.items()):
-        # A key is forgotten once its job is finished, so those cannot be repeated safely.
-        if owner.get(payload) not in done | unsure:
-            status, out = c.call("/queues/q/jobs", {"payload": payload, "max_attempts": 1000000, "key": key})
-            if status not in (200, 201):
-                problem(f"a repeated enqueue answered {status}")
-            if owner.setdefault(payload, out["id"]) != out["id"]:
-                problem(f"repeating an enqueue made job {out['id']} beside {owner[payload]}")
-            payloads[out["id"]] = payload
-            counts["retried"] += 1
-            unsure_new -= 1
+        status, out = c.call("/queues/q/jobs", {"payload": payload, "max_attempts": 1000000, "key": key})
+        if status not in (200, 201):
+            problem(f"a repeated enqueue answered {status}")
+        if owner.setdefault(payload, out["id"]) != out["id"]:
+            problem(f"repeating an enqueue made job {out['id']} beside {owner[payload]}")
+        payloads[out["id"]] = payload
+        counts["retried"] += 1
+        unsure_new -= 1
+    for ident, attempt in acks.items():
+        status, _ = c.call(f"/jobs/{ident}/ack", {"attempt": attempt})
+        if status == 204:
+            done.add(ident)
+        elif status != 409:
+            problem(f"a repeated ack answered {status}")
+        # If it did not get through, the job is still there, and the checks that follow count on it.
+        unsure.discard(ident)
+        counts["retried"] += 1
+    acks.clear()
     keys.clear()
 
 
@@ -181,12 +194,12 @@ for i in range(rounds):
     check_counts(c)
     if i % 50 == 49:
         drain(c)
-    old = next(iter(done), None)
-    if old is not None:
-        status, _ = c.call(f"/jobs/{old}/ack", {"attempt": 1})
-        counts["stale"] += 1
-        if status != 409:
-            problem(f"a second ack of job {old} answered {status}")
+    if last is not None:
+        for more, right in ((0, 204), (1, 409)):
+            status, _ = c.call(f"/jobs/{last[0]}/ack", {"attempt": last[1] + more})
+            counts["stale"] += 1
+            if status != right:
+                problem(f"a second ack of job {last[0]}, {more} attempts later, answered {status}")
     stop = threading.Event()
     threads = [threading.Thread(target=load, args=(stop, random.Random(rng.random()))) for _ in range(8)]
     for t in threads:

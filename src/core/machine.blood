@@ -61,11 +61,26 @@ pub enum Canary {
     LeaveAsleep,
     /// Answers reads and refusals before what they show is durable.
     AnswerAhead,
+    /// Tells everybody who acks a finished job that they finished it.
+    AckAnyAttempt,
+    /// Gives a job more attempts again when the request is repeated.
+    ReviveAgain,
+    /// Ignores the key of a job that is finished but remembered.
+    ForgetKeys,
+    /// Leaves the finished jobs out of snapshots.
+    SnapshotForgets,
 }
 
-pub struct Machine { pub state: State, pub canary: Canary }
+pub struct Machine {
+    pub state: State,
+    pub canary: Canary,
+    /// How long finished jobs are remembered, and how many at most. With either 0, none are.
+    pub remember_ns: u64,
+    pub remember_jobs: u64,
+}
 
-pub fn Machine.new() -> Machine { Machine { state: State.new(), canary: .None } }
+/// An empty queue that remembers no finished jobs.
+pub fn Machine.new() -> Machine { Machine { state: State.new(), canary: .None, remember_ns: 0, remember_jobs: 0 } }
 
 priv fn emit(mut m: Machine, move r: Record, mut log: Vec<Record>) fails { BadRecord } {
     m.state.apply(r)?
@@ -94,17 +109,31 @@ pub fn Machine.sweep(mut m: Machine, now: Now, mut log: Vec<Record>) fails { Bad
 pub fn Machine.enqueue(
     mut m: Machine, queue: str, payload: [u8], run_at: i64, max_attempts: u32, mut log: Vec<Record>,
 ) -> u64 fails { Reject, BadRecord } {
-    m.enqueue_once(queue, "", payload, run_at, max_attempts, mut log)?.0
+    m.enqueue_once(queue, "", payload, run_at, max_attempts, 0, mut log)?.0
 }
 
-/// Like `enqueue`, unless a job named `key` already exists in `queue`: then that job's id comes back
-/// with `false`, and nothing changes.
+/// The job that an enqueue with `key` would find instead of adding one: a job that exists, or one that was
+/// finished within `remember_ns`.
+pub fn Machine.keyed(m: Machine, queue: str, key: str, wall: i64) -> Option<u64> {
+    if key.is_empty() { return .None }
+    let id = m.state.keyed(queue, key)?
+    let .Some(f) = m.state.finish_of(id) else { return .Some(id) }
+    if f.1 <= m.since(wall) || m.canary is .ForgetKeys { .None } else { .Some(id) }
+}
+
+/// Jobs finished at this time or before are remembered no longer.
+priv fn Machine.since(m: Machine, wall: i64) -> i64 {
+    if m.remember_ns > std.i64.MAX.to_u64() || wall < std.i64.MIN + m.remember_ns.to_i64() { std.i64.MIN } else { wall - m.remember_ns.to_i64() }
+}
+
+/// Like `enqueue`, unless `key` already names a job in `queue`: then that job's id comes back with `false`,
+/// and nothing changes. `wall` is the time now.
 pub fn Machine.enqueue_once(
-    mut m: Machine, queue: str, key: str, payload: [u8], run_at: i64, max_attempts: u32, mut log: Vec<Record>,
+    mut m: Machine, queue: str, key: str, payload: [u8], run_at: i64, max_attempts: u32, wall: i64, mut log: Vec<Record>,
 ) -> (u64, bool) fails { Reject, BadRecord } {
     if queue.len() > MAX_QUEUE_NAME || key.len() > MAX_KEY || payload.len() > MAX_PAYLOAD { fail Reject.TooLarge }
     if max_attempts == 0 { fail Reject.BadAttempts }
-    if !key.is_empty() && m.state.keyed(queue, key) is .Some(old) { return (old, false) }
+    if m.keyed(queue, key, wall) is .Some(old) { return (old, false) }
     let id = m.state.next_id
     emit(mut m, .Enqueue { id, queue: queue.clone(), payload: payload.to_vec(), run_at, max_attempts, key: key.clone() }, mut log)?
     (id, true)
@@ -132,21 +161,34 @@ pub fn Machine.lease(
     out
 }
 
+/// Finishes a job. The attempt that finished it may say so again for as long as the job is remembered.
 pub fn Machine.ack(mut m: Machine, t: Token, now: Now, mut log: Vec<Record>) fails { Reject, BadRecord } {
     m.sweep(now, mut log)?
     if !m.state.holds(t) {
         if m.canary is .AcceptStaleAck && m.state.jobs.contains(t.id) { return }
+        if m.state.finish_of(t.id) is .Some(f) { if f.0 == t.attempt || m.canary is .AckAnyAttempt { return } }
         fail Reject.StaleLease
     }
-    emit(mut m, .Ack { id: t.id, attempt: t.attempt }, mut log)?
+    let off = m.remember_ns == 0 || m.remember_jobs == 0
+    if off && m.state.remembered() == 0 { return emit(mut m, .Ack { id: t.id, attempt: t.attempt }, mut log)? }
+    // This one counts too, and is the last to go.
+    let most = if off { 0 } else { m.remember_jobs - 1 }
+    let limit = std.u16.MAX.to_u64() - 1
+    let old = m.state.stale(if off { std.i64.MAX } else { m.since(now.wall) }, most, limit)
+    let forget = if off && old == m.state.remembered() { old + 1 } else { old }
+    emit(mut m, .Finish { id: t.id, attempt: t.attempt, at: now.wall, forget: forget.to_u16() }, mut log)?
 }
 
-/// Gives a job back. `retry_in` overrides the backoff.
+/// Gives a job back. `retry_in` overrides the backoff. If the job was given back already, by this or because
+/// the lease ran out, and nobody has leased it since, there is nothing left to do.
 pub fn Machine.nack(
     mut m: Machine, t: Token, retry_in: Option<u64>, now: Now, mut log: Vec<Record>,
 ) fails { Reject, BadRecord } {
     m.sweep(now, mut log)?
-    if !m.state.holds(t) { fail Reject.StaleLease }
+    if !m.state.holds(t) {
+        if m.state.jobs.get_view(t.id) is .Some(j) { if j.attempt == t.attempt && t.attempt > 0 && !(j.phase is .Leased) { return } }
+        fail Reject.StaleLease
+    }
     let delay = match retry_in { .Some(d) => d, .None => backoff_ns(t.attempt, mix(now.random, t.id)) }
     release(mut m, t, after(now.wall, delay), mut log)?
 }
@@ -160,10 +202,19 @@ pub fn Machine.extend(mut m: Machine, t: Token, by: u64, now: Now, mut log: Vec<
     m.state.set_deadline(t.id, at)
 }
 
-/// Gives a dead job `attempts` more tries, starting now.
-pub fn Machine.revive(mut m: Machine, id: u64, attempts: u32, now: Now, mut log: Vec<Record>) fails { Reject, BadRecord } {
+/// Gives a dead job `attempts` more tries, starting now. `seen` is the attempt it died at, as the caller saw
+/// it. If the job has moved on since then, this was done already, and is not done again.
+pub fn Machine.revive(mut m: Machine, id: u64, attempts: u32, seen: Option<u32>, now: Now, mut log: Vec<Record>) fails { Reject, BadRecord } {
     m.sweep(now, mut log)?
-    let .Some(j) = m.state.jobs.get_view(id) else { fail Reject.NoJob }
+    let .Some(j) = m.state.jobs.get_view(id) else {
+        if seen is .Some(a) && m.state.finish_of(id) is .Some(f) { if f.0 > a { return } }
+        fail Reject.NoJob
+    }
+    if seen is .Some(a) && !(m.canary is .ReviveAgain) {
+        // Still leased at `a`, it has not died there yet, and nobody gave it more.
+        if j.attempt > a || (j.attempt == a && j.phase is .Ready) { return }
+        if j.attempt < a { fail Reject.NotDead }
+    }
     if !(j.phase is .Dead) { fail Reject.NotDead }
     if attempts == 0 || attempts > std.u32.MAX - j.attempt { fail Reject.BadAttempts }
     emit(mut m, .Revive { id, attempts, run_at: now.wall }, mut log)?

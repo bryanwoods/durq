@@ -206,7 +206,19 @@ Exclusivity applies to the queue's own state. A worker that is paused past its d
 
 **Bounded attempts.** A job is delivered at most `max_attempts` times, plus any attempts granted by `retry`, then becomes dead. A crash during a delivery counts as an attempt. Dead jobs are kept until they are retried or deleted.
 
-**Idempotent enqueue.** While a job with a given key exists in a queue, enqueueing that key again returns the existing job. The key is released when the job is acked or deleted, so this protects retries of an enqueue, not deduplication over all time.
+**Idempotent enqueue.** While a job with a given key exists in a queue, and for a time after it is acked, enqueueing that key again returns that job. Deleting the job releases the key at once. This protects retries of an enqueue, not deduplication over all time.
+
+**Recognized repeats.** Finished jobs are remembered for 10 minutes, the latest 100,000 of them, and both limits can be set (`--remember-ms`, `--remember-jobs`). Above about 170 finished jobs a second, the second limit makes the time shorter. So a request whose answer was lost can be sent again:
+
+| Request | Sent again |
+|---|---|
+| enqueue with a `key` | Returns the same job |
+| ack | 204, if this attempt is the one that finished the job. Any other attempt gets 409 |
+| nack | 204, if the job is waiting or dead and nobody has leased it since. It changes nothing |
+| retry with `attempt` | 204, and the job gets no further attempts |
+| delete | 404, which means it is gone |
+
+Three requests have no such protection. An extend that is repeated extends twice. An unanswered lease holds its jobs until it runs out. An enqueue without a key adds another job. The time is measured on the wall clock, so setting that forward forgets sooner. Memory survives restarts, but not `durq salvage`.
 
 **Ordering.** A lease returns due jobs by `run_at`, then by id. Because of retries and concurrent workers, this is not FIFO processing. `run_at` uses the wall clock.
 
@@ -220,7 +232,7 @@ The exception is what the note does not cover. It is written after every commit 
 
 ### What does not hold
 
-**An unanswered request is indeterminate.** A timeout or dropped connection means the operation may or may not have taken effect.
+**An unanswered request is indeterminate.** A timeout or dropped connection means the operation may or may not have taken effect. Repeat it to find out, as [above](#what-holds).
 
 ## Testing
 
@@ -248,7 +260,7 @@ A run is a pure function of its seed, so a failure can be replayed exactly and r
 
 Four TLA+ specifications, checked with TLC, describe group commit, the log with its snapshots and compaction, leases and keys, and the disk space kept free. A process crash or a power loss may come between any two disk calls, any call may fail, and a failed fsync may discard what it was asked to write. The properties include liveness: every caller is answered, recovery finishes, and every job ends. [spec/README.md](spec/README.md) describes them.
 
-Each specification is also checked with known bugs put back, 38 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
+Each specification is also checked with known bugs put back, 44 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
 
 The specifications are tied to the code by traces. The simulator records every disk call, answer and recovered state, and TLC checks that the specifications allow each one. This shows agreement on the runs that were traced, not in general.
 
@@ -260,7 +272,7 @@ Five concurrent HTTP clients use two queues while the server is killed with `SIG
 |---:|---:|---:|---:|---:|
 | 110 | 1,000 | 71,812 | 5,000 | 0 |
 
-The checker rejected all 250 histories in which one answer had been altered, and all eight servers built with a bug.
+The checker rejected all 250 histories in which one answer had been altered, and every one of 14 servers built with a bug.
 
 The same property is checked inside the process: real threads call the queue on the simulated disk, with compactions and failing fsyncs beside them, and then the power is cut. The same runs are made in virtual time, where a seed picks which caller goes next, so that a failure can be repeated. These tests found a second defect. A compaction requested by a program that embeds the library could leave its waiting threads asleep; the server was not affected ([BUGS.md](BUGS.md), number 6).
 
@@ -273,7 +285,7 @@ The same property is checked inside the process: real threads call the queue on 
 | The same on XFS | 50 | 0 | 0 |
 | The same on btrfs | 50 | 0 | 0 |
 
-After each restart the test reconciles every job against what clients were told, and resends unanswered enqueues with their original keys. Terminating the VM discards the guest's page cache. It does not exercise the volatile cache of a physical drive. A server built without fsync fails this test on all three filesystems.
+After each restart the test reconciles every job against what clients were told, and resends unanswered enqueues with their original keys and unanswered acks with their attempts. A resent ack that is refused means that the job must still be there. Terminating the VM discards the guest's page cache. It does not exercise the volatile cache of a physical drive. A server built without fsync fails this test on all three filesystems.
 
 ### Other checks
 
@@ -282,7 +294,7 @@ After each restart the test reconciles every job against what clients were told,
 - **Arbitrary bytes:** records, snapshots and whole directories are altered at random, usually with their checksums made right again. Recovery must refuse them or produce a queue that works and is the same when opened twice.
 - **Salvage:** in the simulator, every queue that is damaged is also salvaged, and the result is compared with the model job by job: nothing intact may be left out, nothing may go missing or come back without being reported, and no attempt number may be given out twice. Two planted bugs are caught.
 - **HTTP:** random requests go to two servers, plainly to one and chunked, split or pipelined to the other. Answers and state must match, and a refused request must change nothing.
-- **Upgrades:** directories written by three earlier versions open with the same jobs, attempts, keys and counts, also with a note left behind by a newer version.
+- **Upgrades:** directories written by three earlier versions, and by this one, open with the same jobs, attempts, keys and counts, also with a note left behind by a newer version.
 - **Mutation testing:** the core, log and queue code is changed in one small way at a time, and some test must notice. Mutants that change nothing observable are listed, with reasons, in `scripts/mutants.txt`.
 - **Concurrency and memory safety:** no reports from ThreadSanitizer under 32 concurrent clients, or from AddressSanitizer under malformed and truncated requests.
 
@@ -337,12 +349,12 @@ Request and response bodies are JSON. Payloads are base64, up to 1 MiB decoded. 
 
 | Request | Body | Success |
 |---|---|---|
-| `POST /queues/{q}/jobs` | `payload`, `run_at_ms` (now), `max_attempts` (5), `key` (none) | 201 `{"id"}`; 200 if the key's job exists |
+| `POST /queues/{q}/jobs` | `payload`, `run_at_ms` (now), `max_attempts` (5), `key` (none) | 201 `{"id"}`; 200 if the key names a job already |
 | `POST /queues/{q}/lease` | `max` (1, at most 64), `lease_ms` (30000) | 200 `{"jobs":[{"id","attempt","payload"}]}` |
 | `POST /jobs/{id}/ack` | `attempt` | 204 |
 | `POST /jobs/{id}/nack` | `attempt`, `retry_ms` (1 s, doubling to 10 min, with jitter) | 204 |
 | `POST /jobs/{id}/extend` | `attempt`, `by_ms` | 204 |
-| `POST /jobs/{id}/retry` | `attempts` (5) | 204; gives a dead job more attempts |
+| `POST /jobs/{id}/retry` | `attempts` (5), `attempt` (none) | 204; gives a dead job more attempts. Name the `attempt` it died at, as `dead` lists it, to make this safe to repeat |
 | `DELETE /jobs/{id}` | | 204; the job must not be leased |
 | `GET /queues` | | 200, every queue with its counts |
 | `GET /queues/{q}/stats` | | 200 `{"ready","leased","dead","done"}` |
@@ -354,10 +366,10 @@ Request and response bodies are JSON. Payloads are base64, up to 1 MiB decoded. 
 
 | Response | Meaning | Client action |
 |---|---|---|
-| 409 to ack, nack or extend | The lease is no longer valid: the job is finished, or was or will be given to another worker | Abandon the job |
+| 409 to ack, nack or extend | The lease is no longer valid: another attempt finished the job, or it was or will be given to another worker | Abandon the job |
 | 507 | No room for new jobs | Back off; existing jobs can still be completed |
 | 503 | The server is overloaded or stopping, possibly after a disk failure | Retry with backoff |
-| None | Indeterminate | Repeat the request. For an enqueue, use the same `key` |
+| None | Indeterminate | Repeat the request. For an enqueue, use the same `key`; for a retry, name the `attempt` |
 
 ## Building and running
 

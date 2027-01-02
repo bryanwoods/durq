@@ -4,7 +4,8 @@ namespace durq.sim
 
 pub enum Action {
     Enqueue { queue: u64, key: u64, size: u64, delay_s: u64, max_attempts: u32 },
-    Revive { pick: u64, attempts: u32 },
+    /// `seen` picks the attempt to name, if any.
+    Revive { pick: u64, attempts: u32, seen: u64 },
     Drop { pick: u64 },
     Tick,
     /// Something else on the disk takes or frees space.
@@ -71,6 +72,9 @@ pub struct Climate {
     pub compact_min_bytes: u64,
     /// Whether the disk is small enough to fill up.
     pub small_disk: bool,
+    /// How long finished jobs are remembered, and how many.
+    pub keep_ns: u64,
+    pub keep_jobs: u64,
 }
 
 pub fn Climate.of(seed: u64) -> Climate {
@@ -84,6 +88,8 @@ pub fn Climate.of(seed: u64) -> Climate {
         segment_bytes: 300 + r.pick(4000),
         compact_min_bytes: 500 + r.pick(12000),
         small_disk: r.pick(3) == 0,
+        keep_ns: [0u64, 3, 30, 100000, 100000][r.pick(5)] * 1000000000,
+        keep_jobs: [1u64, 4, 1000, 1000][r.pick(4)],
     }
 }
 
@@ -128,7 +134,7 @@ pub fn action(seed: u64, c: Climate, i: u64) -> Action {
         30 | 31 => .Nack { worker, pick: r.next(), delay_s: if r.pick(2) == 0 { .Some(r.pick(5)) } else { .None } },
         32 => .Extend { worker, pick: r.next(), by_s: r.pick(6) },
         k if k >= 33 && k < 38 => .Pass { s: if r.pick(30) == 0 { r.pick(900) } else { r.pick(3) } },
-        40 => .Revive { pick: r.next(), attempts: (1 + r.pick(3)).to_u32() },
+        40 => .Revive { pick: r.next(), attempts: (1 + r.pick(3)).to_u32(), seen: r.pick(4) },
         41 => .Drop { pick: r.next() },
         42 => .Tick,
         43 => .Resize { extra: r.pick([1u64, 300, 20000][r.pick(3)]) },

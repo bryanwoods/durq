@@ -28,7 +28,7 @@ test "gauges count what happened and match the files" {
         q.ack(held[0].token)?
         let g = q.gauges()
         assert g.jobs == 4 && g.records == 8 && g.commits == 7
-        assert g.live_bytes == 4 * (64 + 1 + 10)
+        assert g.live_bytes == 4 * (64 + 1 + 10) + 40
         assert g.wal_bytes == on_disk()?.0
         let all: u64 = 0
         for b in g.commit_buckets { all += b }
@@ -36,11 +36,11 @@ test "gauges count what happened and match the files" {
         q.compact()?
         let g = q.gauges()
         assert g.compactions == 1 && g.wal_bytes == on_disk()?.0 && g.jobs == 4 && g.records == 8
-        // 300 bytes are live and the limit is 1000. An enqueue is judged with 129 bytes of overhead.
-        assert !full(q, 571)?
+        // 340 bytes are live and the limit is 1000. An enqueue is judged with 129 bytes of overhead.
+        assert !full(q, 531)?
         assert q.gauges().refused_full == 0
         assert q.drop_job(6)? == ()
-        assert full(q, 572)?
+        assert full(q, 532)?
         assert q.gauges().refused_full == 1
         assert q.space_needed() > 0
     }
@@ -113,11 +113,12 @@ test "the room a queue asks for is the sum the design gives" {
         assert snap > 0 && snap < 330
         assert q.space_needed() == (830 - 16) + 330 + (330 - snap) + 165 + 330 + 100 + 500 + 1000
         for l in q.lease("q", 2, 1000000000)? { q.ack(l.token)? }
-        // With the jobs gone the old snapshot still has to be copied, but is never more than the tail.
+        // The finished jobs are remembered in 40 bytes each. The old snapshot still has to be copied, but is
+        // never more than the tail.
         let g = q.gauges()
-        assert g.live_bytes == 0 && g.wal_bytes < 500
+        assert g.live_bytes == 80 && g.wal_bytes < 580 && snap > 80
         let (tail, seg) = (g.wal_bytes, std.num.max(g.wal_bytes, 300))
-        assert q.space_needed() == (500 - tail) + std.num.max(seg, snap) + 100 + 500 + 1000
+        assert q.space_needed() == (580 - tail) + 80 + 40 + std.num.max(seg, snap) + 100 + 500 + 1000
     }
 }
 

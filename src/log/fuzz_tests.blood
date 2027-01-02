@@ -26,13 +26,14 @@ priv fn bytes(mut t: std.Tape, most: u64) -> Vec<u8> { [t.pick(256).to_u8() for 
 priv fn record(mut t: std.Tape) -> durq.core.Record {
     let id = number(mut t)
     let run_at = number(mut t).to_i64()
-    match t.pick(8) {
+    match t.pick(9) {
         0 | 1 => durq.core.Record.Enqueue { id, queue: text(mut t), payload: bytes(mut t, 20), run_at, max_attempts: short(mut t), key: text(mut t) },
         2 => durq.core.Record.Lease { id, attempt: short(mut t) },
         3 => durq.core.Record.Ack { id, attempt: short(mut t) },
         4 => durq.core.Record.Nack { id, attempt: short(mut t), run_at },
         5 => durq.core.Record.Dead { id, attempt: short(mut t) },
         6 => durq.core.Record.Revive { id, attempts: short(mut t), run_at },
+        7 => durq.core.Record.Finish { id, attempt: short(mut t), at: run_at, forget: std.num.min(number(mut t), 65535).to_u16() },
         _ => durq.core.Record.Drop { id, attempt: short(mut t) },
     }
 }
@@ -94,6 +95,8 @@ test "a well-sealed frame of nonsense is refused or means one record" (seed: u64
 /// A state reached by random but sensible use, with deadlines and all phases.
 priv fn used(mut t: std.Tape) -> durq.core.Machine fails { durq.core.BadRecord } {
     let m = durq.core.Machine.new()
+    m.remember_ns = t.pick(30)
+    m.remember_jobs = t.pick(6)
     let log: Vec<durq.core.Record> = []
     let held: Vec<durq.core.Token> = []
     let mono: u64 = 0
@@ -102,11 +105,11 @@ priv fn used(mut t: std.Tape) -> durq.core.Machine fails { durq.core.BadRecord }
         let now = durq.core.Now { mono, wall: mono.to_i64(), random: t.pick(1000) }
         try {
             match t.pick(7) {
-                0 | 1 | 2 => { let _ = m.enqueue_once(text(mut t), text(mut t), bytes(mut t, 12), t.pick(50).to_i64(), 1 + t.pick(3).to_u32(), mut log)? },
+                0 | 1 | 2 => { let _ = m.enqueue_once(text(mut t), text(mut t), bytes(mut t, 12), t.pick(50).to_i64(), 1 + t.pick(3).to_u32(), now.wall, mut log)? },
                 3 => { for l in m.lease(text(mut t), 1 + t.pick(3), t.pick(9), now, mut log)? { held.push(l.token) } },
                 4 => { if held.len() > 0 { m.ack(held[t.pick(held.len())], now, mut log)? } },
                 5 => { if held.len() > 0 { m.nack(held[t.pick(held.len())], .Some(t.pick(5)), now, mut log)? } },
-                _ => m.revive(1 + t.pick(8), 1, now, mut log)?,
+                _ => m.revive(1 + t.pick(8), 1, .None, now, mut log)?,
             }
         } catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
     }
@@ -143,7 +146,7 @@ priv fn forge(mut b: Vec<u8>, from: u64, mut t: std.Tape) {
             let to = body + 4 * t.pick((end - body) / 4 + 1)
             for i in 0..(if t.pick(2) == 0 { 4u64 } else { 8 }) { if to + i < end { b[to + i] = 255 } }
         },
-        2 => b[body - 1] = t.pick(22).to_u8(),
+        2 => b[body - 1] = t.pick(23).to_u8(),
         _ => if end > body { b[body + t.pick(end - body)] = t.pick(256).to_u8() },
     }
     reseal(mut b, at, end)
@@ -163,7 +166,7 @@ test "a forged snapshot is refused or gives a state that works" (seed: u64, mut 
             let again = durq.log.encode_snapshot(s, 500)
             assert durq.log.encode_snapshot(durq.log.decode_snapshot(again, 500)?, 500) == again
             s.end_leases()
-            work(durq.core.Machine { state: move s, canary: .None })?
+            work(durq.core.Machine { state: move s, canary: .None, remember_ns: 5, remember_jobs: 3 })?
         }
     }
 }
@@ -178,7 +181,7 @@ priv fn work(move m: durq.core.Machine) fails { durq.core.BadRecord } {
         }
     }
     for id in m.state.jobs.keys() {
-        m.revive(id, 1, now, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
+        m.revive(id, 1, .None, now, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
         m.drop_job(id, now, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => {} }
     }
     let _ = m.enqueue("a", [1u8], 0, 1, mut log) catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, _ => 0 }

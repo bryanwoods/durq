@@ -8,6 +8,10 @@ priv const SECOND: u64 = 1000000000
 test "the state machine agrees with the reference model" (seed: u64, mut t: std.Tape) {
     let real = durq.core.Machine.new()
     let model = durq.sim.Model.new()
+    real.remember_ns = t.pick(4) * 20 * SECOND
+    real.remember_jobs = [0u64, 1, 3, 1000][t.pick(4)]
+    model.keep_ns = real.remember_ns
+    model.keep_jobs = real.remember_jobs
     let log: Vec<durq.core.Record> = []
     let tokens: Vec<durq.core.Token> = []
     let mono: u64 = 0
@@ -23,7 +27,7 @@ test "the state machine agrees with the reference model" (seed: u64, mut t: std.
                 let max = (1 + t.pick(3)).to_u32()
                 let body = [t.pick(256).to_u8()]
                 let key = if t.bool() { "" } else { "k${t.pick(4)}" }
-                assert real.enqueue_once(q, key, body, at, max, mut log)?.0 == model.enqueue_once(q, key, body, at, max)
+                assert real.enqueue_once(q, key, body, at, max, wall, mut log)?.0 == model.enqueue_once(q, key, body, at, max, wall)
             },
             2 | 3 => {
                 let n = 1 + t.pick(3)
@@ -53,11 +57,12 @@ test "the state machine agrees with the reference model" (seed: u64, mut t: std.
             },
             8 => {
                 let (id, more) = (1 + t.pick(12), (1 + t.pick(3)).to_u32())
-                let ok = try { real.revive(id, more, now, mut log)?; true } catch {
+                let seen: Option<u32> = if t.bool() { .Some(t.pick(4).to_u32()) } else { .None }
+                let ok = try { real.revive(id, more, seen, now, mut log)?; true } catch {
                     durq.core.Reject.NoJob | durq.core.Reject.NotDead | durq.core.Reject.Busy => false,
                     _ => ?,
                 }
-                assert ok == model.revive(id, more, now)
+                assert ok == model.revive(id, more, seen, now)
             },
             9 => {
                 let id = 1 + t.pick(12)

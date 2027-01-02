@@ -6,7 +6,7 @@ Four TLA+ specifications of durq, checked with TLC. They are models: TLC shows t
 |---|---|---|---|
 | `Storage.tla` | Segments, snapshots, compaction and recovery, one disk call at a time. A process crash or power loss may come between any two calls, any call may fail, and a failed fsync may discard data or directory changes | No acknowledged record is lost; recovery refuses only damaged logs; damage is not passed over | Writes, compactions and recovery finish |
 | `GroupCommit.tla` | Callers sharing fsyncs: who leads, who sleeps, who is woken, with disk failures, crashes and recovery | Nobody is answered before the disk is; at most one leader | Every caller is answered or refused; a failed server restarts |
-| `Leases.tla` | Leases, attempts, keys, both clocks, and answers that wait for the disk | One believer in a lease at a time; tokens are never reissued; attempts stay within the limit; finished jobs stay finished; one job per key | Every job is finished, deleted or dead, if leases are not extended for ever |
+| `Leases.tla` | Leases, attempts, keys, both clocks, and answers that wait for the disk | One believer in a lease at a time; tokens are never reissued; attempts stay within the limit; finished jobs stay finished, and only the attempt that finished one is told so; a repeated retry gives no more attempts; one job per key | Every job is finished, deleted or dead, if leases are not extended for ever |
 | `Space.tla` | The room kept free on the disk | Finishing existing jobs never fills the disk; a compaction that starts fits | |
 
 ## Running them

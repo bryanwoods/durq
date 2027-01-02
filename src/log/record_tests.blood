@@ -7,6 +7,7 @@ test "every record keeps its bytes, and reads back" {
         (.Enqueue { id: 1, queue: "q", payload: [7u8, 8], run_at: -2, max_attempts: 5, key: "k" }, "25000000e4a95d7a060100000000000000feffffffffffffff050000000100000071020000000708010000006b"),
         (.Lease { id: 1, attempt: 2 }, "0d0000009f22e95302010000000000000002000000"),
         (.Ack { id: 1, attempt: 2 }, "0d000000fa1a3b6303010000000000000002000000"),
+        (.Finish { id: 1, attempt: 2, at: 3, forget: 258 }, "170000008d4e2c750a01000000000000000200000003000000000000000201"),
         (.Nack { id: 1, attempt: 2, run_at: 3 }, "15000000914f9774040100000000000000020000000300000000000000"),
         (.Dead { id: 1, attempt: 2 }, "0d000000a48bd7c105010000000000000002000000"),
         (.Revive { id: 1, attempts: 2, run_at: 3 }, "15000000a6c98963070100000000000000020000000300000000000000"),
@@ -27,5 +28,24 @@ test "every record keeps its bytes, and reads back" {
             assert (try durq.log.frame_at(out, 0)) is .Err(_)
             out[i] = out[i] ^ 1
         }
+    }
+}
+
+test "a finish record that ends early is refused" {
+    let out: Vec<u8> = []
+    durq.log.encode(mut out, .Finish { id: 1, attempt: 2, at: 3, forget: 258 })
+    for missing in 1..=2u64 {
+        let b: Vec<u8> = out.view_of()[0..out.len() - missing].to_vec()
+        durq.log.seal(mut b, 0)
+        assert (try durq.log.decode(b, durq.log.frame_at(b, 0)?)) is .Err(_)
+    }
+}
+
+test "a snapshot names only finished jobs that were given out" {
+    for (next, refused) in [(5u64, true), (6, false)] {
+        let s = durq.core.State.new()
+        s.remember(durq.core.Finished { id: 5, attempt: 1, at: 0, queue: "", key: "" })?
+        s.next_id = next
+        assert ((try durq.log.decode_snapshot(durq.log.encode_snapshot(s, 9), 9)) is .Err(_)) == refused
     }
 }

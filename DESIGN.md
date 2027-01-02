@@ -33,12 +33,23 @@ If the fsync of the directory fails after old files were removed, a power loss c
 
 An enqueue can carry a key. While a job with that key exists in the queue, the same enqueue returns that job. The key is part of the job's record, so it survives crashes, and a repeated enqueue waits for the original to be durable before it is answered.
 
+## Requests made twice
+
+A finished job leaves behind its number, the attempt that finished it, the time, and its key. That is enough to answer a repeated ack or enqueue as the first time. It counts as 40 bytes plus the key and queue name, less than the job took, so finishing a job never needs more room than it gives back.
+
+- **Forgetting is logged.** The record of an ack says how many of the jobs finished longest ago to forget. Replay then forgets the same ones, whatever the clock and the settings are by then. So nothing is forgotten until the next ack, but a key is free once its time is up: a new job takes it over.
+- **Nack and retry need no memory.** A job that is waiting or dead at some attempt has been given back at that attempt, by the nack or because the lease ran out. A dead job leaves that state only by a retry or a delete, so a retry that names the attempt it saw can tell whether it was done. If the job is still leased at that attempt, it never died there, and the retry is refused.
+- **Repeats wait** until what they report is durable, like every answer.
+- **With the memory off** (`--remember-ms 0`), acks are logged as in older versions.
+
+In `spec/Leases.tla` a finished job may be forgotten at any later ack, or never, and the properties hold either way.
+
 ## Files
 
 | File | Contents |
 |---|---|
 | `wal-<first record>.seg` | 16-byte header, then batches: a marker holding its own file offset and first record number, then records. Everything is framed as length, CRC-32C, type, body |
-| `snap-<record>.snap` | every live job before that record, with a CRC over the whole file |
+| `snap-<record>.snap` | every live job before that record and the finished ones still remembered, with a CRC over the whole file |
 | `durable` | how far the log is known to be durable |
 | `boot` | which boot of the machine the queue last ran in |
 | `LOCK` | held while the directory is open |
@@ -71,6 +82,8 @@ Compaction starts a new segment, writes a snapshot to a temporary file, fsyncs i
 Batch markers say which records a damaged stretch held. Damaged records are stepped over by their own lengths, if that leads exactly to the next marker with the right number of records, or, where there is no marker to count by, if it skips no intact record. If not, intact records are looked for in between. Since a payload can hold bytes that look like records, what is found that way may add a job and do nothing else.
 
 Jobs are numbered in sequence, so a number that no record shows is a job that is lost. A job lost from a damaged snapshot can only be counted, or, if the snapshot's own count is damaged too, only be said to be possible. A payload made on purpose to hold a snapshot's job record could take the place of its own job in that count.
+
+The new queue remembers no finished jobs. A request repeated from before the salvage may be refused, or add a job again.
 
 ## Time
 
@@ -118,7 +131,7 @@ After every step the queue's answer is compared with the model's. After every cr
 
 ### Planted bugs
 
-A simulator that finds nothing proves nothing, so `durq sim --canaries` plants twenty known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
+A simulator that finds nothing proves nothing, so `durq sim --canaries` plants 24 known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
 
 Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways. The note now also catches some of what the bugs in recovery let through, so fewer seeds catch those than before there was one.
 
@@ -144,6 +157,15 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 | Never record the boot | 12 | I1, I7 |
 | Salvage without skipping attempts | 79 | I7 |
 | Salvage without listing lost jobs | 87 | I7 |
+
+Four more came with the memory of finished jobs. Over seeds 0 to 199 at 3,000 steps each:
+
+| Planted bug | Seeds that caught it | Broke, judging by answers only |
+|---|---|---|
+| Accept an ack of a finished job from any attempt | 161 | I2 |
+| Give more attempts again when a retry is repeated | 199 | I1, I4, I7 |
+| Ignore the key of a finished job | 144 | I1 |
+| Leave finished jobs out of snapshots | 103 | I1 |
 
 ## Not checked
 

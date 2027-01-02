@@ -42,7 +42,7 @@ If the disk itself is failing, copy the directory off it first with a tool such 
 
 If it says that records are missing from the end of the log, the log was cut short or overwritten there, or files were deleted or copied while the server ran. To go on without those records, delete the file `durable` in the queue's directory. What was lost stays lost, and may include finished jobs coming back.
 
-**Requests get no answer.** They may have taken effect. Send enqueues with a `key` so they are safe to repeat. Acks are safe to repeat: a 409 means the job is finished or was given to someone else.
+**Requests get no answer.** They may have taken effect. Send them again within 10 minutes (`--remember-ms`). Enqueues need a `key` for that, and retries the `attempt`. A repeated ack gets the same answer as the first; a 409 means that another attempt finished the job or has it. Don't repeat an extend that only had to happen once.
 
 ## Back it up
 

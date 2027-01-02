@@ -20,7 +20,8 @@ MS = 1_000_000
 PAGE = 64              # the most dead jobs one answer lists, lowest id first
 SLOP = 3 * MS          # the two processes' clocks, and the API's rounding to milliseconds
 FAR = 10**30
-READY, LEASED, DEAD = "ready", "leased", "dead"
+# A finished job is remembered for longer than any of these runs take.
+READY, LEASED, DEAD, DONE = "ready", "leased", "dead", "done"
 Job = collections.namedtuple("Job", "id q key tag phase attempt max run0 run1 end0 end1")
 # jobs in id order, the next id, and how many were acked in each queue
 State = collections.namedtuple("State", "jobs next done")
@@ -133,22 +134,27 @@ def step(s, op):
         j = x.jobs[i] if i is not None else None
         if kind in ("ack", "nack", "extend"):
             if not j or j.phase != LEASED or j.attempt != args[1]:
-                status, n = 409, x
+                # Asked again: it was finished by this attempt, or given back and nobody has had it since.
+                again = j and j.attempt == args[1] and (kind == "ack" and j.phase == DONE or kind == "nack" and j.phase in (READY, DEAD) and j.attempt)
+                status, n = 204 if again else 409, x
             elif kind == "ack":
-                status, n = 204, put(x, i, None)._replace(done=tuple(d + (k == j.q) for k, d in enumerate(x.done)))
+                status, n = 204, put(x, i, j._replace(phase=DONE, end0=0, end1=0, run0=0, run1=0, tag=""))._replace(done=tuple(d + (k == j.q) for k, d in enumerate(x.done)))
             elif kind == "nack":
                 status, n = 204, put(x, i, over(j, op.a, op.b, args[2]))
             else:
                 status, n = 204, put(x, i, j._replace(end0=j.end0 + args[2], end1=j.end1 + args[2]))
         elif kind == "retry":
-            if not j:
+            seen = args[2]
+            if not j or j.phase == DONE and not (seen and j.attempt > seen):
                 status, n = 404, x
-            elif j.phase != DEAD:
+            elif seen and (j.attempt > seen or j.attempt == seen and j.phase == READY):
+                status, n = 204, x
+            elif j.phase != DEAD or seen and j.attempt < seen:
                 status, n = 409, x
             else:
                 status, n = 204, put(x, i, j._replace(phase=READY, max=j.attempt + args[1], run0=op.a, run1=op.b))
         else:
-            status = 404 if not j else 409 if j.phase == LEASED else 204
+            status = 404 if not j or j.phase == DONE else 409 if j.phase == LEASED else 204
             n = put(x, i, None) if status == 204 else x
         if not known or status == op.status:
             out.append([x, n])
@@ -171,6 +177,9 @@ def promises(op):
 def perform(config, op):
     trail, had = config
     for path in step(trail[-1][0], op):
+        # Never answered and without effect, it may as well not have happened.
+        if op.status is None and all(s == trail[-1][0] for s in path):
+            continue
         new = list(trail)
         for s in path:
             if s != new[-1][0]:
@@ -211,7 +220,7 @@ class TooHard(Exception):
     pass
 
 
-def check(events, most=200_000):
+def check(events, most=30_000):
     """`events` is a list of ("call", op), ("return", op), ("kill",) and ("stop",). Answers None if the
     history is allowed, or the index of the first event that cannot be explained."""
     configs, open_ops = {(((EMPTY, 0),), frozenset())}, {}
@@ -253,6 +262,8 @@ def check(events, most=200_000):
                 for op in open_ops.values():
                     if op.n not in had:
                         for path in step(s, op):
+                            if op.status is None and all(x == s for x in path):
+                                continue
                             left.update(path if e[0] == "kill" else ())
                             n = (path[-1], had | {op.n})
                             if n not in seen:
@@ -279,7 +290,7 @@ class Recorder:
     def __init__(self, binary, home, seed, clients):
         self.binary, self.data, self.clients = binary, os.path.join(home, "q"), clients
         self.rng, self.lock = random.Random(seed), threading.Lock()
-        self.events, self.count, self.tokens = [], 0, []
+        self.events, self.count, self.tokens, self.latest = [], 0, [], None
         # Monotonic, but reading as wall time, which is what run_at needs.
         self.offset = time.time_ns() - time.monotonic_ns()
 
@@ -315,6 +326,8 @@ class Recorder:
         else:
             path = f"/jobs/{args[0]}/{kind}"
             body = dict(attempts=args[1]) if kind == "retry" else dict(attempt=args[1])
+            if kind == "retry" and args[2]:
+                body["attempt"] = args[2]
             if kind == "nack" and args[2] is not None:
                 body["retry_ms"] = args[2] // MS
             if kind == "extend":
@@ -323,6 +336,8 @@ class Recorder:
             self.count += 1
             n, a = self.count, self.now()
             self.events.append(["call", n])
+            if kind in ("ack", "nack", "retry") or kind == "enqueue" and args[1]:
+                self.latest = kind, args
         status = answer = None
         try:
             conn.request({True: "POST", False: "GET"}.get(post, post), path, json.dumps(body) if body is not None else None)
@@ -349,10 +364,15 @@ class Recorder:
         return status is not None
 
     def choose(self, r, n):
+        # Often what somebody else has just asked and may not have been answered yet.
+        if self.latest and r.random() < 0.1:
+            return self.latest
         roll, q = r.random(), r.randrange(2)
         if roll < 0.28:
             run_at = r.choice([None, None, 0, 5 * MS, self.now() // MS * MS + r.randrange(60) * MS])
-            return "enqueue", (q, r.choice(["", "", "a", "b"]), f"{n}-{r.randrange(10**9)}", r.randrange(1, 4), run_at)
+            # A key is taken for good once used, so there are new ones all the time, each for a few requests.
+            key = r.choice(["", r.choice("ab") + str(self.count // 30)])
+            return "enqueue", (q, key, f"{n}-{r.randrange(10**9)}", r.randrange(1, 4), run_at)
         if roll < 0.50:
             return "lease", (q, r.randrange(1, 4), r.choice([15, 60_000, 60_000, 60_000]) * MS)
         if roll < 0.80 and self.tokens:
@@ -360,8 +380,8 @@ class Recorder:
             ident, attempt = r.choice(self.tokens[-6:])
             return r.choice([("ack", (ident, attempt)), ("ack", (ident, attempt)), ("nack", (ident, attempt, r.choice([None, 0, 10 * MS]))),
                              ("extend", (ident, attempt, r.choice([5, 1000]) * MS))])
-        ident = r.choice(self.tokens[-12:])[0] if self.tokens else 1
-        return r.choice([("stats", q), ("dead", q), ("retry", (ident, r.randrange(1, 3))), ("delete", (ident,))])
+        ident, attempt = r.choice(self.tokens[-12:]) if self.tokens else (1, 1)
+        return r.choice([("stats", q), ("dead", q), ("retry", (ident, r.randrange(1, 3), r.choice([None, attempt, attempt]))), ("delete", (ident,))])
 
     def outlive(self, conn, k, r):
         """Extends a short lease and uses it after it would have run out."""
@@ -384,7 +404,7 @@ class Recorder:
         n = 0
         while self.request(conn, k, *self.choose(r, f"{k}.{n}")):
             n += 1
-            if r.random() < 0.06 and not self.outlive(conn, k, r):
+            if r.random() < 0.1 and not self.outlive(conn, k, r):
                 break
             if r.random() < 0.3:
                 time.sleep(r.random() * 0.004)
@@ -436,8 +456,8 @@ def altered(events, r):
         # By more than the leases a kill may have left unanswered.
         new = op._replace(answer=((op.answer[0][0], op.answer[0][1] + 40, op.answer[0][2]),) + op.answer[1:])
     else:
-        # An ack answered twice.
-        new, twice = op, op._replace(n=10**9, client=98)
+        # An ack by another attempt that was accepted too.
+        new, twice = op, op._replace(n=10**9, client=98, args=(op.args[0], op.args[1] + 40))
         at = events.index(("return", op))
         return events[:at + 1] + [("call", twice), ("return", twice)] + events[at + 1:]
     return [(e[0], new) if len(e) > 1 and e[1] == op else e for e in events]

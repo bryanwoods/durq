@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that linear.py notices broken servers. Builds durq with each of these bugs, in a copy, and
 requires a violation. Their fsyncs take 5 ms more, because some bugs only show while one is under way, and
-a fast disk leaves them too little time. Usage: scripts/linear_broken.py [--runs N]"""
+a fast disk leaves them too little time. Usage: scripts/linear_broken.py [--runs N] [--only TEXT]"""
 import pathlib, shutil, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -18,6 +18,11 @@ BUGS = {
     "a read is answered before what it shows is durable": (QUEUE, "s.m.stats(queue)) }\n    if failed { fail QueueFailed {} }\n    settle(q)?\n", "s.m.stats(queue)) }\n    if failed { fail QueueFailed {} }\n"),
     "a refusal is answered before what it shows is durable": (QUEUE, "    if !(e is .TooLarge | .BadAttempts) { settle(q)? }\n", ""),
     "only the leader waits": (QUEUE, "if s.durable >= lsn { Role.Done }", "if s.durable >= lsn || s.leading { Role.Done }"),
+    "a repeated ack is answered before the first is durable":
+        (QUEUE, "    let p = q.submit_ack(t)" + ELSE + WAIT, "    let again = q.mem.with { s => s.m.state.finish_of(t.id) is .Some(_) }\n    let p = q.submit_ack(t)" + ELSE + "    if !again { q.wait(p.lsn)? }\n"),
+    "any attempt may say that it finished a job": (MACHINE, "f.0 == t.attempt || m.canary is .AckAnyAttempt", "f.0 >= t.attempt"),
+    "a compaction forgets the finished jobs": (QUEUE, "!(q.cfg.canary is .SnapshotForgets)", "false"),
+    "a repeated retry gives more attempts again": (MACHINE, "if seen is .Some(a) && !(m.canary is .ReviveAgain)", "if seen is .Some(a) && a == 0"),
     "extend does nothing": (MACHINE, "    m.state.set_deadline(t.id, at)\n}", "    let _ = at\n}"),
     "a crash on the last attempt gives another": (STATE, "if spent { Phase.Dead } else", "if spent && false { Phase.Dead } else"),
 }
@@ -26,7 +31,10 @@ SYNC = "fn sync(f: FileId) fails { IoError } { "
 SLOW = SYNC + "let _ = std.sync.WaitFlag.new().wait_timeout(5000000); "
 runs = sys.argv[sys.argv.index("--runs") + 1] if "--runs" in sys.argv else "24"
 missed = []
+only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
 for name, (path, old, new) in BUGS.items():
+    if only not in name:
+        continue
     with tempfile.TemporaryDirectory() as tmp:
         for f in ("package.blood", "package.lock"):
             shutil.copy(ROOT / f, tmp)

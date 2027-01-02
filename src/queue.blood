@@ -17,6 +17,10 @@ pub struct Config {
     /// New jobs are refused unless this much disk would remain beyond what recovery and one
     /// compaction need. Filling the disk completely would fail the queue and stop it reopening.
     pub reserve_bytes: u64 = 16777216,
+    /// How long a finished job is remembered, so that a repeated ack or enqueue is recognized, and how many
+    /// at most, the latest ones. With either 0, none are.
+    pub remember_ns: u64 = 600000000000,
+    pub remember_jobs: u64 = 100000,
     pub canary: durq.core.Canary = .None,
 }
 
@@ -24,9 +28,9 @@ pub struct EnqueueOpts {
     /// Wall-clock nanoseconds since the epoch; `.None` is now.
     pub run_at: Option<i64> = .None,
     pub max_attempts: u32 = 5,
-    /// While a job with this key exists in the queue, enqueueing it again returns that job instead of
-    /// adding one. Makes an enqueue whose answer was lost safe to repeat. Forgotten once the job is
-    /// finished or deleted.
+    /// While a job with this key exists in the queue, and for `remember_ns` after it is finished, enqueueing it
+    /// again returns that job instead of adding one. Makes an enqueue whose answer was lost safe to repeat.
+    /// Deleting the job frees the key at once.
     pub dedupe_key: Option<str> = .None,
 }
 
@@ -100,7 +104,7 @@ pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { Io
     let note = durq.log.Note.start(dir, next_lsn, durq.log.note_limit(cfg.reserve_bytes))
     Queue {
         mem: std.sync.Mutex.new(Mem {
-            m: durq.core.Machine { state, canary: cfg.canary }, batch: [], batch_records: 0, snap_bytes,
+            m: durq.core.Machine { state, canary: cfg.canary, remember_ns: cfg.remember_ns, remember_jobs: cfg.remember_jobs }, batch: [], batch_records: 0, snap_bytes,
             next_lsn, durable: next_lsn, failed: .None, leading: false, waiters: Vec.new_linear<Waiter>(),
             free: Disk.free(dir) ?? std.u64.MAX, tail_len,
             g: Gauges {
@@ -182,18 +186,19 @@ pub fn Queue.space_needed(q: Queue) -> u64 { q.mem.with { s => needed(s, q.cfg, 
 
 pub fn Queue.submit_enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> Pending<Enqueued>
     needs { Clock } fails { durq.core.Reject, QueueFailed } {
-    let run_at = opts.run_at ?? Clock.wall_now()
+    let wall = Clock.wall_now()
+    let run_at = opts.run_at ?? wall
     let key = opts.dedupe_key ?? ""
     q.mem.with { mut s =>
         check_open(s)?
-        let known = !key.is_empty() && s.m.state.keyed(queue, key) is .Some(_)
+        let known = s.m.keyed(queue, key, wall) is .Some(_)
         if !known && too_full(s, q.cfg, payload.len() + queue.len() + key.len() + 128) {
             s.g.refused_full += 1
             fail durq.core.Reject.Full
         }
         let log: Vec<durq.core.Record> = []
         let out: Result<(u64, bool), durq.core.Reject> = try {
-            .Ok(s.m.enqueue_once(queue, key, payload, run_at, opts.max_attempts, mut log)?)
+            .Ok(s.m.enqueue_once(queue, key, payload, run_at, opts.max_attempts, wall, mut log)?)
         } catch {
             durq.core.BadRecord { .. } => fail broken(mut s),
             e => .Err(e),
@@ -260,14 +265,14 @@ pub fn Queue.submit_extend(q: Queue, t: durq.core.Token, by_ns: u64) -> Pending<
     }
 }
 
-/// Gives a dead job `attempts` more tries.
-pub fn Queue.submit_revive(q: Queue, id: u64, attempts: u32) -> Pending<()>
+/// Gives a dead job `attempts` more tries. With `seen`, the attempt it died at, this is safe to repeat.
+pub fn Queue.submit_revive(q: Queue, id: u64, attempts: u32, seen: Option<u32>) -> Pending<()>
     needs { Clock, Random } fails { durq.core.Reject, QueueFailed } {
     let now = read_clock(q.cfg.canary)
     q.mem.with { mut s =>
         check_open(s)?
         let log: Vec<durq.core.Record> = []
-        let out: Result<(), durq.core.Reject> = try { .Ok(s.m.revive(id, attempts, now, mut log)?) } catch {
+        let out: Result<(), durq.core.Reject> = try { .Ok(s.m.revive(id, attempts, seen, now, mut log)?) } catch {
             durq.core.BadRecord { .. } => fail broken(mut s),
             e => .Err(e),
         }
@@ -320,7 +325,7 @@ priv fn commit_held(q: Queue, mut w: durq.log.Writer, force: bool) needs { Disk 
             let fits = q.cfg.canary is .NoDiskReserve || s.free >= s.m.state.live_bytes + 2 * s.batch.len() + std.num.min(4096, q.cfg.reserve_bytes / 4)
             let due = fits && (force || tight || w.wal_bytes + s.batch.len() > limit)
             // Taken under the same lock as the batch, so it covers exactly the records before `next`.
-            let snapshot: Option<Vec<u8>> = if due { .Some(durq.log.encode_snapshot(s.m.state, s.next_lsn)) } else { .None }
+            let snapshot: Option<Vec<u8>> = if due { .Some(durq.log.snapshot_of(s.m.state, s.next_lsn, !(q.cfg.canary is .SnapshotForgets))) } else { .None }
             let first = s.next_lsn - s.batch_records
             s.batch_records = 0
             .Some(Work { bytes: std.mem.take(mut s.batch), first, next: s.next_lsn, snapshot: move snapshot })
@@ -530,9 +535,9 @@ pub fn Queue.extend(q: Queue, t: durq.core.Token, by_ns: u64)
     move p.value
 }
 
-pub fn Queue.revive(q: Queue, id: u64, attempts: u32)
+pub fn Queue.revive(q: Queue, id: u64, attempts: u32, seen: Option<u32> = .None)
     needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
-    let p = q.submit_revive(id, attempts) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
+    let p = q.submit_revive(id, attempts, seen) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
     q.wait(p.lsn)?
     move p.value
 }

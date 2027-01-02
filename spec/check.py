@@ -12,12 +12,12 @@ VERSION, SHA256 = "1.7.4", "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b
 
 STORAGE = ("NothingLost AckedIsDurable RefusesOnlyDamage TailIsOneSegment", "RecoveryEnds WritesEnd CompactionEnds")
 COMMIT = ("AckedIsDurable OneLeader SomebodyLeads SleepersAreWatched TypeOK", "EveryCallerReturns FailureRestarts")
-LEASES = ("RecordsFit TokensUnique Exclusive AttemptsBounded NothingLost NothingReturns KeysUnique", "EveryJobEnds")
+LEASES = ("RecordsFit TokensUnique Exclusive AttemptsBounded NothingLost NothingReturns KeysUnique Remembers RevivedOnce", "EveryJobEnds")
 SPACE = ("NeverFills CompactionFits", "")
 storage = dict(MaxRecords=3, MaxBatch=2, SegItems=4, MaxCrashes=2, MaxFaults=1, MaxCompactions=1, MaxRot=0)
 commit = dict(Callers="{a, b, c}", MaxFaults=1, MaxCrashes=1, MaxOutside=1, Relative="TRUE")
 leases = dict(Jobs="{1, 2}", Queues="{1}", Keys="{0, 1}", MaxAttempts=2, MaxRevives=0, LeaseTimes="{2}", Delays="{0, 1}",
-              Jumps="{2}", MaxCrashes=1, MaxPend=2, MaxTries=2, Floor=0, CanExtend="TRUE")
+              Jumps="{2}", MaxCrashes=1, MaxPend=2, MaxTries=2, Floor=0, CanExtend="TRUE", Forgets="FALSE")
 one_job = dict(leases, Jobs="{1}", MaxRevives=1, MaxTries=3, MaxCrashes=2)
 space = dict(Cap=150, Job=5, Rec=2, Mark=2, Reserve=12, Seg=20, Ratio=4, Filler=30)
 
@@ -28,6 +28,7 @@ QUICK = [
     ("storage, liveness", "Storage", dict(storage, MaxRecords=2, MaxCrashes=1), "", STORAGE[1]),
     ("group commit", "GroupCommit", commit, *COMMIT),
     ("leases", "Leases", dict(leases, MaxPend=1), LEASES[0], ""),
+    ("leases, forgotten", "Leases", dict(leases, MaxPend=1, MaxCrashes=1, CanExtend="FALSE", Forgets="TRUE"), LEASES[0], ""),
     ("leases, one job retried", "Leases", one_job, LEASES[0], ""),
     ("leases, liveness", "Leases", dict(one_job, CanExtend="FALSE"), "", LEASES[1]),
     ("space", "Space", space, *SPACE),
@@ -76,12 +77,18 @@ BUGS = [
     ("Barging", "BUGS.md, waits of 633 ms", "GroupCommit", commit, "", "EveryCallerReturns", "temporal"),
     ("StayUp", "BUGS.md, a failed server kept running", "GroupCommit", commit, "", "FailureRestarts", "temporal"),
     ("ReviveNeedsDead", "BUGS.md #2", "Leases", one_job, LEASES[0], "", "RecordsFit"),
-    ("AcceptStaleAck", "planted", "Leases", one_job, LEASES[0], "", "NothingReturns"),
+    ("AcceptStaleAck", "planted", "Leases", one_job, LEASES[0], "", "NothingReturns|Remembers"),
     ("NoLeaseRecords", "planted", "Leases", one_job, LEASES[0], "", "TokensUnique|RecordsFit"),
     ("WallClockLeases", "planted", "Leases", one_job, LEASES[0], "", "Exclusive"),
     ("IgnoreLimitOnCrash", "planted", "Leases", one_job, LEASES[0], "", "RecordsFit|AttemptsBounded"),
     ("IgnoreKeys", "planted", "Leases", leases, LEASES[0], "", "RecordsFit|KeysUnique"),
     ("AnswerRepeatEarly", "planted", "Leases", leases, LEASES[0], "", "NothingLost"),
+    ("AnswerRepeatAckEarly", "planted", "Leases", one_job, LEASES[0], "", "NothingReturns|Remembers"),
+    ("AckAnyAttempt", "planted", "Leases", one_job, LEASES[0], "", "Remembers"),
+    ("RepeatNackActs", "planted", "Leases", one_job, LEASES[0], "", "Exclusive"),
+    ("ReviveAgain", "planted", "Leases", dict(one_job, MaxRevives=2, MaxTries=4, MaxCrashes=0), LEASES[0], "", "RevivedOnce"),
+    ("ForgetKeys", "planted", "Leases", leases, LEASES[0], "", "KeysUnique"),
+    ("SnapshotForgets", "planted", "Leases", one_job, LEASES[0], "", "Remembers"),
     ("NoExpiry", "planted", "Leases", dict(one_job, CanExtend="FALSE"), "", LEASES[1], "temporal"),
     ("ForgetLogGrowth", "BUGS.md #4", "Space", space, *SPACE, "NeverFills"),
     ("NoReserve", "BUGS.md, a full disk failed the queue", "Space", space, *SPACE, "NeverFills|CompactionFits"),

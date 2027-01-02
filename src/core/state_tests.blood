@@ -120,7 +120,7 @@ test "attempts granted to a dead job stay within range" {
     m.nack(t, .Some(0), now, mut log)?
     assert m.stats("q").dead == 1
     for (more, good) in [(0u32, false), (std.u32.MAX, false), (std.u32.MAX - 1, true)] {
-        let ok = try { m.revive(id, more, now, mut log)?; true } catch { durq.core.Reject.BadAttempts => false, _ => ? }
+        let ok = try { m.revive(id, more, .None, now, mut log)?; true } catch { durq.core.Reject.BadAttempts => false, _ => ? }
         assert ok == good
     }
 }
@@ -130,7 +130,7 @@ test "names, keys and payloads may be as long as the limits and no longer" {
     for (q, k, p, good) in [(most_q, most_k, most_p, true), (most_q + 1, 1, 1, false), (1, most_k + 1, 1, false), (1, 1, most_p + 1, false)] {
         let m = durq.core.Machine.new()
         let log: Vec<durq.core.Record> = []
-        let out = try { let _ = m.enqueue_once(std.text.repeat("q", q), std.text.repeat("k", k), [0u8 for _ in 0..p], 0, 1, mut log)?; true }
+        let out = try { let _ = m.enqueue_once(std.text.repeat("q", q), std.text.repeat("k", k), [0u8 for _ in 0..p], 0, 1, 0, mut log)?; true }
             catch { durq.core.Reject.TooLarge => false, _ => ? }
         assert out == good
     }
@@ -149,4 +149,190 @@ test "equal states have equal snapshots, whatever order they were built in" {
 test "one random draw is spread over many jobs" {
     assert durq.core.mix(1, 2) == 7727250483648783541 && durq.core.mix(0, 1) == 8027708214854509594
     assert durq.core.mix(std.u64.MAX, 7) == 12965054716161106711
+}
+
+// ---- Requests made twice ----
+
+priv const SEC: u64 = 1000000000
+
+priv fn at(s: u64) -> durq.core.Now { durq.core.Now { mono: s * SEC, wall: (s * SEC).to_i64(), random: 0 } }
+
+priv fn keeping(seconds: u64, jobs: u64) -> durq.core.Machine {
+    let m = durq.core.Machine.new()
+    m.remember_ns = seconds * SEC
+    m.remember_jobs = jobs
+    m
+}
+
+/// Adds a job, leases it, and answers its token.
+priv fn leased(mut m: durq.core.Machine, key: str, max: u32, s: u64, mut log: Vec<durq.core.Record>) -> durq.core.Token
+    fails { durq.core.Reject, durq.core.BadRecord } {
+    let _ = m.enqueue_once("q", key, [], 0, max, at(s).wall, mut log)?
+    m.lease("q", 1, 1000 * SEC, at(s), mut log)?[0].token
+}
+
+priv fn says(r: Result<(), durq.core.Reject>) -> str { match r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+priv fn ack(mut m: durq.core.Machine, id: u64, attempt: u32, s: u64, mut log: Vec<durq.core.Record>) -> str fails { durq.core.BadRecord } {
+    let r: Result<(), durq.core.Reject> = try { .Ok(m.ack(durq.core.Token { id, attempt }, at(s), mut log)?) } catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, e => .Err(e) }
+    says(r)
+}
+
+priv fn nack(mut m: durq.core.Machine, id: u64, attempt: u32, s: u64, mut log: Vec<durq.core.Record>) -> str fails { durq.core.BadRecord } {
+    let r: Result<(), durq.core.Reject> = try { .Ok(m.nack(durq.core.Token { id, attempt }, .Some(0), at(s), mut log)?) } catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, e => .Err(e) }
+    says(r)
+}
+
+priv fn revive(mut m: durq.core.Machine, id: u64, seen: Option<u32>, s: u64, mut log: Vec<durq.core.Record>) -> str fails { durq.core.BadRecord } {
+    let r: Result<(), durq.core.Reject> = try { .Ok(m.revive(id, 1, seen, at(s), mut log)?) } catch { durq.core.BadRecord { id } => fail durq.core.BadRecord { id }, e => .Err(e) }
+    says(r)
+}
+
+/// What replaying the log gives, which must be the state in memory.
+priv fn replayed(m: durq.core.Machine, log: Vec<durq.core.Record>) -> bool fails { durq.core.BadRecord } {
+    let s = durq.core.State.new()
+    for r in log { s.apply(r)? }
+    durq.log.encode_snapshot(s, 1000) == durq.log.encode_snapshot(m.state, 1000)
+}
+
+test "only the attempt that finished a job may say so again" {
+    let (m, log) = (keeping(10, 5), Vec.new<durq.core.Record>())
+    let t = leased(mut m, "k", 3, 1, mut log)?
+    assert nack(mut m, 1, 1, 1, mut log)? == "ok"
+    assert m.lease("q", 1, 1000 * SEC, at(1), mut log)?[0].token == durq.core.Token { id: 1, attempt: 2 }
+    assert ack(mut m, 1, t.attempt, 1, mut log)? == "Reject.StaleLease"
+    assert ack(mut m, 1, 2, 1, mut log)? == "ok"
+    let n = log.len()
+    assert ack(mut m, 1, 2, 2, mut log)? == "ok" && ack(mut m, 1, 1, 2, mut log)? == "Reject.StaleLease" && ack(mut m, 1, 3, 2, mut log)? == "Reject.StaleLease"
+    // Nothing else can be done to it, and none of this changed anything.
+    assert nack(mut m, 1, 2, 2, mut log)? == "Reject.StaleLease"
+    let dropped: Option<()> = try m.drop_job(1, at(2), mut log)
+    assert dropped is .None && log.len() == n && m.stats("q").done == 1 && replayed(m, log)?
+}
+
+test "a job given back may be given back again until somebody has it" {
+    let (m, log) = (keeping(10, 5), Vec.new<durq.core.Record>())
+    let _ = leased(mut m, "", 2, 1, mut log)?
+    assert nack(mut m, 1, 1, 1, mut log)? == "ok" && nack(mut m, 1, 1, 1, mut log)? == "ok" && nack(mut m, 1, 2, 1, mut log)? == "Reject.StaleLease"
+    assert log.len() == 3
+    let _ = m.lease("q", 1, 1000 * SEC, at(1), mut log)?
+    assert nack(mut m, 1, 1, 1, mut log)? == "Reject.StaleLease"
+    // The last attempt: the job is dead, and the answer is the same.
+    assert nack(mut m, 1, 2, 1, mut log)? == "ok" && nack(mut m, 1, 2, 1, mut log)? == "ok" && log.len() == 5
+    // A job nobody ever leased was never given back.
+    let _ = m.enqueue("q", [], 0, 1, mut log)?
+    assert nack(mut m, 2, 0, 1, mut log)? == "Reject.StaleLease" && nack(mut m, 9, 1, 1, mut log)? == "Reject.StaleLease"
+}
+
+test "a retry that names the attempt it saw happens once" {
+    let (m, log) = (keeping(10, 5), Vec.new<durq.core.Record>())
+    let _ = leased(mut m, "", 1, 1, mut log)?
+    // Leased at attempt 1, so it is not dead at 1, and was never at 2.
+    assert revive(mut m, 1, .None, 1, mut log)? == "Reject.NotDead" && revive(mut m, 1, .Some(1), 1, mut log)? == "Reject.NotDead" && revive(mut m, 1, .Some(2), 1, mut log)? == "Reject.NotDead"
+    assert nack(mut m, 1, 1, 1, mut log)? == "ok"
+    assert revive(mut m, 1, .Some(2), 1, mut log)? == "Reject.NotDead" && m.stats("q").dead == 1
+    assert revive(mut m, 1, .Some(1), 1, mut log)? == "ok"
+    let n = log.len()
+    assert revive(mut m, 1, .Some(1), 1, mut log)? == "ok" && log.len() == n
+    // Dead again, at 2. Asking about 1 is an old question; asking about 2 is a new one.
+    let _ = m.lease("q", 1, 1000 * SEC, at(1), mut log)?
+    assert revive(mut m, 1, .Some(1), 1, mut log)? == "ok"
+    assert nack(mut m, 1, 2, 1, mut log)? == "ok"
+    assert revive(mut m, 1, .Some(1), 1, mut log)? == "ok" && m.stats("q").dead == 1
+    assert revive(mut m, 1, .Some(2), 1, mut log)? == "ok" && m.stats("q").ready == 1
+    // Finished at 3.
+    let _ = m.lease("q", 1, 1000 * SEC, at(1), mut log)?
+    assert ack(mut m, 1, 3, 1, mut log)? == "ok"
+    assert revive(mut m, 1, .Some(2), 1, mut log)? == "ok" && revive(mut m, 1, .Some(3), 1, mut log)? == "Reject.NoJob" && revive(mut m, 1, .None, 1, mut log)? == "Reject.NoJob"
+    assert replayed(m, log)?
+}
+
+test "a key names a finished job until its time is up, and then a new one" {
+    let (m, log) = (keeping(10, 5), Vec.new<durq.core.Record>())
+    let _ = leased(mut m, "k", 1, 1, mut log)?
+    assert ack(mut m, 1, 1, 5, mut log)? == "ok"
+    assert m.enqueue_once("q", "k", [], 0, 1, at(5).wall, mut log)? == (1u64, false)
+    assert m.enqueue_once("q", "k", [], 0, 1, at(15).wall - 1, mut log)? == (1u64, false)
+    // Another queue has its own keys.
+    assert m.enqueue_once("r", "k", [], 0, 1, at(5).wall, mut log)? == (2u64, true)
+    let before = m.state.live_bytes
+    assert m.enqueue_once("q", "k", [], 0, 1, at(15).wall, mut log)? == (3u64, true)
+    // The old one gave up its name, in 2 bytes.
+    assert m.state.live_bytes == before + 64 + 2 - 2
+    // It is still known by its number. The key names the new job, which may be finished in turn.
+    assert ack(mut m, 1, 1, 15, mut log)? == "ok"
+    assert m.enqueue_once("q", "k", [], 0, 1, at(15).wall, mut log)? == (3u64, false)
+    let t = m.lease("q", 1, 1000 * SEC, at(15), mut log)?[0].token
+    assert ack(mut m, t.id, 1, 16, mut log)? == "ok" && ack(mut m, 1, 1, 16, mut log)? == "Reject.StaleLease"
+    assert m.enqueue_once("q", "k", [], 0, 1, at(16).wall, mut log)? == (3u64, false)
+    assert replayed(m, log)?
+    // A clock set back makes a job look finished in the future. It is remembered.
+    assert m.enqueue_once("q", "k", [], 0, 1, std.i64.MIN, mut log)? == (3u64, false)
+}
+
+test "the oldest finished jobs are forgotten first, by number and by age" {
+    let (m, log) = (keeping(10, 3), Vec.new<durq.core.Record>())
+    for i in 1..=5u64 { let _ = leased(mut m, "k$i", 1, i, mut log)?; assert ack(mut m, i, 1, i, mut log)? == "ok" }
+    assert [f.id for f in m.state.all_finished()] == [3u64, 4, 5]
+    assert ack(mut m, 2, 1, 5, mut log)? == "Reject.StaleLease" && ack(mut m, 3, 1, 5, mut log)? == "ok"
+    // Its key is free, though its time was not up.
+    assert m.enqueue_once("q", "k2", [], 0, 1, at(5).wall, mut log)? == (6u64, true)
+    // At 14 the one from 4 is ten seconds old.
+    let _ = m.lease("q", 1, 1000 * SEC, at(6), mut log)?
+    assert ack(mut m, 6, 1, 14, mut log)? == "ok"
+    assert [f.id for f in m.state.all_finished()] == [5u64, 6]
+    assert m.state.live_bytes == 2 * (40 + 1 + 2) && replayed(m, log)?
+}
+
+test "turning the memory off forgets what is there" {
+    for (ns, jobs) in [(0u64, 5u64), (10, 0)] {
+        let (m, log) = (keeping(10, 5), Vec.new<durq.core.Record>())
+        for i in 1..=4u64 { let _ = leased(mut m, "k$i", 1, i, mut log)?; if i < 4 { assert ack(mut m, i, 1, i, mut log)? == "ok" } }
+        m.remember_ns = ns * SEC
+        m.remember_jobs = jobs
+        assert ack(mut m, 4, 1, 4, mut log)? == "ok" && ack(mut m, 4, 1, 4, mut log)? == "Reject.StaleLease" && ack(mut m, 3, 1, 4, mut log)? == "Reject.StaleLease"
+        assert m.state.remembered() == 0 && m.state.live_bytes == 0 && m.stats("q").done == 4
+        // From then on the records are the ones older versions read.
+        let t = leased(mut m, "", 1, 5, mut log)?
+        assert ack(mut m, t.id, 1, 5, mut log)? == "ok" && log[log.len() - 1] == durq.core.Record.Ack { id: 5, attempt: 1 }
+        assert replayed(m, log)?
+    }
+}
+
+test "finished jobs that no history could produce are refused" {
+    for (id, attempt, queue, key, refused) in [
+        (2u64, 1u32, "q", "k", false), (2, 1, "", "", false), (2, 1, "q", "", true), (2, 0, "q", "k", true), (1, 1, "q", "k", true), (3, 1, "q", "k", true),
+        (2, 1, "q", "taken", true), (2, 1, "q", "old", true), (2, 1, "r", "old", false),
+    ] {
+        let s = durq.core.State.new()
+        s.adopt(durq.core.Job { key: "taken", ..job(1, .Ready, 0, 1) })?
+        s.remember(durq.core.Finished { id: 3, attempt: 1, at: 0, queue: "q", key: "old" })?
+        let got: Result<(), durq.core.BadRecord> = try s.remember(durq.core.Finished { id, attempt, at: 0, queue: queue.clone(), key: key.clone() })
+        if (got is .Err(_)) != refused { std.test.fail_msg("job $id attempt $attempt key $key of $queue") }
+    }
+    // A record that finishes what is not leased, or forgets more than there are.
+    for (r, refused) in [
+        (durq.core.Record.Finish { id: 1, attempt: 1, at: 0, forget: 0 }, false), (durq.core.Record.Finish { id: 1, attempt: 1, at: 0, forget: 2 }, false),
+        (durq.core.Record.Finish { id: 1, attempt: 1, at: 0, forget: 3 }, true), (durq.core.Record.Finish { id: 1, attempt: 2, at: 0, forget: 0 }, true),
+        (durq.core.Record.Finish { id: 2, attempt: 1, at: 0, forget: 0 }, true), (durq.core.Record.Finish { id: 3, attempt: 1, at: 0, forget: 0 }, true),
+    ] {
+        let s = durq.core.State.new()
+        s.adopt(job(1, .Leased, 1, 1))?
+        s.adopt(job(2, .Ready, 0, 1))?
+        s.remember(durq.core.Finished { id: 3, attempt: 1, at: 0, queue: "", key: "" })?
+        if ((try s.apply(r)) is .Err(_)) != refused { std.test.fail_msg("${id_of(r)}, refused: ${!refused}") }
+    }
+}
+
+/// One record can say at most 65,535, and this one is among them.
+test "a memory larger than one record can forget goes over several acks" {
+    let (m, log) = (keeping(10, 100000), Vec.new<durq.core.Record>())
+    for i in 1..=65540u64 { m.state.remember(durq.core.Finished { id: i, attempt: 1, at: 0, queue: "", key: "" })? }
+    m.state.next_id = 65541
+    m.remember_jobs = 0
+    for left in [7u64, 0, 0] {
+        let t = leased(mut m, "", 1, 1, mut log)?
+        assert ack(mut m, t.id, 1, 1, mut log)? == "ok"
+        if m.state.remembered() != left { std.test.fail_msg("${m.state.remembered()} are left, not $left") }
+    }
 }

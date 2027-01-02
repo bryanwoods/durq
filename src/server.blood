@@ -19,7 +19,7 @@ pub struct NackReq { pub attempt: u32, pub retry_ms: Option<u64> = .None }
 @derive(std.Json)
 pub struct ExtendReq { pub attempt: u32, pub by_ms: u64 }
 @derive(std.Json)
-pub struct RetryReq { pub attempts: u32 = 5 }
+pub struct RetryReq { pub attempts: u32 = 5, pub attempt: Option<u32> = .None }
 @derive(std.Json)
 pub struct NamedStats { pub name: str, pub ready: u64, pub leased: u64, pub dead: u64, pub done: u64 }
 @derive(std.Json)
@@ -168,7 +168,7 @@ priv fn act(q: Queue, route: u32, req: http.Request) -> http.Response
         q.nack(durq.core.Token { id, attempt: b.attempt }, retry)?
     } else if route == RETRY {
         let b: RetryReq = body(req)?
-        q.revive(id, b.attempts)?
+        q.revive(id, b.attempts, b.attempt)?
     } else if route == DELETE {
         q.drop_job(id)?
     } else {
