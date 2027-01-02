@@ -8,4 +8,6 @@ context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
 curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh -o "$context/install.sh"
 docker build -q -t durq-powercut -f scripts/powercut/Dockerfile "$context" > /dev/null
-docker run --rm -v "$PWD:/src:ro" durq-powercut sh /src/scripts/powercut/inside.sh "${1:-120}" "${2:-3}" "${3:-ext4,xfs,btrfs}"
+kvm=; [ ! -e /dev/kvm ] || kvm="--device /dev/kvm"
+# shellcheck disable=SC2086
+docker run --rm $kvm -v "$PWD:/src:ro" durq-powercut sh /src/scripts/powercut/inside.sh "${1:-120}" "${2:-3}" "${3:-ext4,xfs,btrfs}" "${REPLAY:-}"

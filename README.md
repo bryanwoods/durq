@@ -382,6 +382,7 @@ blood test                          # unit, property and model checks
 ./durq sim --seeds 100000           # the simulation above
 scripts/kill9.sh 1000               # SIGKILL under load
 scripts/powercut.sh 150             # VM power loss; needs Docker
+scripts/drivecache.sh 10 60         # what a drive's own cache may lose; needs Docker
 python3 scripts/hammer.py ./durq    # concurrent clients
 python3 scripts/hostile.py ./durq   # malformed and stalled requests
 python3 scripts/soak.py ./durq 90   # memory and disk growth

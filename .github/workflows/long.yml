@@ -38,6 +38,8 @@ jobs:
               blood test durq.log.fuzz_tests -k frame -k record -k snapshot --fuzz 600s
               blood test durq.log.fuzz_tests -k "arbitrary bytes" --release --seeds "$(date +%s):50000"
               python3 scripts/fuzz_http.py ./durq 200000 "$(date +%s)"
+          - name: drive cache
+            run: scripts/drivecache.sh 20 1500
           - name: threads
             run: |
               blood test durq.sim.threads_tests --release --seeds "$(date +%s):400"

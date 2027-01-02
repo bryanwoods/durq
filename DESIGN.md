@@ -87,6 +87,7 @@ Lease deadlines use monotonic time and are never logged. A restart ends every le
 | Damage test | Every byte of every file in a small log, damaged one at a time; the newest segment cut short or overwritten to its end, with every version of its note |
 | Linearizability | Concurrent HTTP clients of the real server, which is killed under them |
 | Kill test | The real server on a real disk, killed under load |
+| Drive-cache test | The real server on Linux with every write and flush recorded. The disk is rebuilt as of each flush, with any of the later writes missing, as a drive with a volatile cache may leave it |
 | Power-cut test | The real server in virtual Linux machines on ext4, XFS and btrfs, with the whole machine killed under load |
 | Hostile clients | Malformed, mutated, reset and stalled requests against the real server |
 | Upgrades | Directories written by earlier versions |
@@ -146,5 +147,5 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 
 - Every order of threads. The thread tests and ThreadSanitizer see the orders that happen to occur; only the specification explores all of them, for three or four callers.
 - Damage to bytes that were already durable when a write next to them is torn. We assume a torn write harms only what it was writing.
-- Power loss on physical hardware. The power-cut test loses the guest's page cache, but not the cache inside a real drive.
+- Power loss on physical hardware. The power-cut test loses the guest's page cache, and the drive-cache test rebuilds what a drive that honors flushes may hold. Neither is a real drive. Neither would notice a missing fsync of a directory on ext4, XFS or btrfs, which write a new file's name along with the file; the simulator and `Storage.tla` do.
 - A disk that lies about fsync. Nothing in software can survive that.

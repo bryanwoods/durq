@@ -9,11 +9,18 @@ if [ ! -f "$dir/disk.img" ]; then
     truncate -s 512M "$dir/disk.img"
     "mkfs.$FS" -q "$dir/disk.img"
 fi
+more= memory=512
+if [ -n "${REPLAY:-}" ]; then
+    memory=2048
+    truncate -s 4G "$dir/log.img"
+    more="-drive file=$dir/log.img,format=raw,if=none,id=l,cache=unsafe -device virtio-blk-pci,drive=l"
+fi
+[ ! -w /dev/kvm ] || more="$more -accel kvm"
 case $(uname -m) in
-aarch64) set -- qemu-system-aarch64 -M virt -cpu max -append "console=ttyAMA0 quiet loglevel=0 panic=-1 durqfs=$FS" ;;
-*) set -- qemu-system-x86_64 -cpu max -append "console=ttyS0 quiet loglevel=0 panic=-1 durqfs=$FS" ;;
+aarch64) set -- qemu-system-aarch64 -M virt -cpu max -append "console=ttyAMA0 quiet loglevel=0 panic=-1 durqfs=$FS ${REPLAY:+durqreplay=$REPLAY}" ;;
+*) set -- qemu-system-x86_64 -cpu max -append "console=ttyS0 quiet loglevel=0 panic=-1 durqfs=$FS ${REPLAY:+durqreplay=$REPLAY}" ;;
 esac
-exec "$@" -m 512 -smp 1 -display none -monitor none -serial stdio -no-reboot -kernel /vm/kernel -initrd /vm/initrd \
+exec "$@" -m "$memory" -smp 1 -display none -monitor none -serial stdio -no-reboot -kernel /vm/kernel -initrd /vm/initrd \
     -drive "file=$dir/disk.img,format=raw,if=none,id=d,cache=writeback" -device virtio-blk-pci,drive=d \
-    -netdev "user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-pci,netdev=n,romfile= \
+    $more -netdev "user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:$port-:80" -device virtio-net-pci,netdev=n,romfile= \
     < /dev/null 1>&2
