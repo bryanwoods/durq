@@ -170,6 +170,6 @@ Four more came with the memory of finished jobs. Over seeds 0 to 199 at 3,000 st
 ## Not checked
 
 - Every order of threads. On fibers the seed picks an order, switching only between the queue's critical sections, at disk calls and at `Clock.turn`. Real threads and ThreadSanitizer cover the rest, in the orders that happen to occur. Only the specification explores every order, for three or four callers.
-- Damage to bytes that were already durable when a write next to them is torn. We assume a torn write harms only what it was writing.
+- That nothing is lost when a torn write also ruins durable bytes beside it. We assume that it harms only what it was writing. The simulator does try the other case: noise in the last sector, of 512 or 4,096 bytes, of the newest segment, of the note, or of both. durq then refuses to open if the log ends before the note or an intact batch follows the damage, and salvage keeps the rest. Otherwise it opens with the records before the damage. Nothing shows that there were others.
 - Power loss on physical hardware. The power-cut test loses the guest's page cache, and the drive-cache test rebuilds what a drive that honors flushes may hold. Neither is a real drive. Neither would notice a missing fsync of a directory on ext4, XFS or btrfs, which write a new file's name along with the file; the simulator and `Storage.tla` do.
 - A disk that lies about fsync. Nothing in software can survive that.

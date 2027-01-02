@@ -533,29 +533,64 @@ priv fn try_chop(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
         _ => [(durq.core.mix(seed, i) % 256).to_u8() for i in at..bytes.len()],
     }
     durq.DiskCtl.chop(path, at, junk)
-    let whole = ends_at(path, first)
-    try_salvage(mut c, .Some(whole))
-    if c.violation is .Some(_) { return }
-    // The records still whole. Zeros over zeros do no damage.
-    let now = durq.Disk.read_all(path) ?? []
-    let ends = first
+    note(mut c, "    $path is damaged from byte $at on")
+    judge_end(mut c, path, first)
+}
+
+/// A write that the power cuts short may also ruin what was in the same sector before it, in the newest
+/// segment, in the note, or in both. That is outside the system model: durq may refuse to open or may have to drop
+/// what the note no longer covers, but it must know which, and lose nothing else.
+priv fn try_tear(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
+    let (segments, _) = durq.log.survey(durq.Disk.list(DIR) ?? [])
+    if segments.len() == 0 || half_made() { return }
+    let first = segments[segments.len() - 1]
+    let path = "$DIR/${durq.log.segment_name(first)}"
+    if seed % 3 != 0 { tear(mut c, path, durq.log.SEGMENT_HEAD, seed / 3) }
+    if seed % 3 != 1 { tear(mut c, "$DIR/${durq.log.NOTE}", 0, durq.core.mix(seed, 1)) }
+    judge_end(mut c, path, first)
+}
+
+/// Fills part of the file's last sector with noise. The first `keep` bytes were synced long before.
+priv fn tear(mut c: Run, path: str, keep: u64, seed: u64) needs { durq.Disk, durq.DiskCtl } {
+    let bytes: Vec<u8> = durq.Disk.read_all(path) ?? []
+    if bytes.len() <= keep { return }
+    let sector: u64 = if seed % 2 == 0 { 512 } else { 4096 }
+    let low = std.num.max(keep, (bytes.len() - 1) / sector * sector)
+    let from = low + seed / 2 % (bytes.len() - low)
+    let to = from + 1 + durq.core.mix(seed, 2) % (bytes.len() - from)
+    let after = [if i < to { (durq.core.mix(seed, i) % 256).to_u8() } else { bytes[i] } for i in from..bytes.len()]
+    durq.DiskCtl.chop(path, from, after)
+    note(mut c, "    the bytes $from to $to of $path are torn")
+}
+
+/// The newest segment or the note is damaged. The log must be refused if it ends before the note or if an
+/// intact batch follows the damage, and otherwise must open with every record before the damage.
+priv fn judge_end(mut c: Run, path: str, first: u64) needs { durq.Disk, durq.DiskCtl } {
+    let ends = ends_at(path, first)
+    let now: Vec<u8> = durq.Disk.read_all(path) ?? []
     let from = durq.log.SEGMENT_HEAD
     while from < now.len() {
         let next: Result<durq.log.Frame, durq.log.Torn> = try durq.log.frame_at(now, from)
         let .Ok(f) = next else { break }
-        if f.kind != durq.log.T_BATCH { ends += 1 }
         from = f.end
     }
+    let followed = from < now.len() && durq.log.last_batch(now, from) is .Some(_)
+    // Torn bytes can cost every job in their sector.
+    c.flipped = 4096
+    try_salvage(mut c, if followed { .None } else { .Some(ends) })
+    c.flipped = 0
+    if c.violation is .Some(_) { return }
     let known = durq.log.read_note(DIR)
     c.tally.rotted += 1
-    note(mut c, "    $path is damaged from byte $at on, leaving the records before $ends. Noted: $known")
+    note(mut c, "    that leaves the records before $ends. Noted: $known")
     for _ in 0..2u64 {
         let opened: Result<u64, str> = try { let q = durq.Queue.open(DIR, config(c))?; defer q.abandon(); .Ok(next_of(q)) }
             catch { durq.IoError { op, path, why } => .Err("$op $path: $why"), durq.log.Corrupt { file, why } => .Err("$file: $why") }
         match opened {
-            .Ok(next) => if ends < known { violate(mut c, "I7", "opened a log that ends at $next, before its note of $known") }
+            .Ok(next) => if followed { violate(mut c, "I7", "opened a log with damage before an intact batch") }
+                else if ends < known { violate(mut c, "I7", "opened a log that ends at $next, before its note of $known") }
                 else if next != ends { violate(mut c, "I7", "recovered up to $next from a log that is whole up to $ends") },
-            .Err(why) => if ends >= known { violate(mut c, "I1", "cannot reopen a log that reaches its note: $why") },
+            .Err(why) => if ends >= known && !followed { violate(mut c, "I1", "cannot reopen a log that reaches its note: $why") },
         }
         durq.DiskCtl.restart()
     }
@@ -624,9 +659,18 @@ priv fn compare_salvaged(mut c: Run, r: durq.log.Salvaged, cut: Option<u64>) nee
     let told = match cut { .Some(n) => std.num.max(n, std.num.min(end, durq.log.read_note(DIR))), .None => end }
     // The model does not go back past the last recovery.
     if told < c.base_lsn || (cut ?? told) < c.base_lsn { return }
+    let why = unlike(c, r, q, cut, told)
+    // Whole records may follow damage in the last batch, and salvage may have used them.
+    if why is .Some(_) && cut is .Some(_) && told < end { if unlike(c, r, q, cut, end) is .None { return } }
+    if why is .Some(w) { violate(mut c, "I7", w) }
+}
+
+/// How the salvaged queue differs from what was there when the log reached `told`.
+priv fn unlike(c: Run, r: durq.log.Salvaged, q: durq.Queue, cut: Option<u64>, told: u64) -> Option<str> {
+    let end = c.disk_end
     let truth = model_at(c, told)
     let kept = model_at(c, match cut { .Some(n) => n, .None => end })
-    let why: Option<str> = q.audit { s, _ =>
+    q.audit { s, _ =>
         let wrong: Option<str> = .None
         let unnamed: u64 = 0
         for e in truth.all {
@@ -662,7 +706,6 @@ priv fn compare_salvaged(mut c: Run, r: durq.log.Salvaged, cut: Option<u64>) nee
         if c.flipped == 0 && cut is .None && (r.doubtful.len() > 0 || r.records > 0) && c.disk_clean { wrong = .Some("doubts about a sound log") }
         wrong
     }
-    if why is .Some(w) { violate(mut c, "I7", w) }
 }
 
 priv fn try_open(mut c: Run) -> Option<durq.Queue> needs { durq.Disk } {
@@ -715,7 +758,7 @@ priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, 
         look_at_disk(mut c)
         try_salvage(mut c, .None)
         if c.violation is .Some(_) { return .None }
-        if seed % 3 == 0 { try_chop(mut c, seed / 3) } else { try_rot(mut c, seed / 3) }
+        match seed % 4 { 0 => try_chop(mut c, seed / 4), 1 => try_tear(mut c, seed / 4), _ => try_rot(mut c, seed / 4) }
         durq.DiskCtl.restore(move before)
         durq.DiskCtl.restart()
         if c.violation is .Some(_) { return .None }
