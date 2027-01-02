@@ -1,0 +1,72 @@
+# Mutants that change nothing a test could or should notice, by reason. scripts/mutate.py skips them.
+
+# The same number either way: at the edge both branches give the same result.
+0da21e5d  src/core/backoff.blood  if delay > room { std.i64.MAX } else { wall + delay.to_i64() }
+4333f446  src/core/machine.blood  let deadline = if lease_for >= std.u64.MAX - now.mono { std.u64.MAX } else { now.mono + lease_for }
+ab45f24f  src/core/machine.blood  let at = if by >= std.u64.MAX - j.deadline { std.u64.MAX } else { j.deadline + by }
+b7088635  src/core/backoff.blood  let room = if wall >= 1 { (std.i64.MAX - wall).to_u64() } else { std.i64.MAX.to_u64() }
+d274d7f3  src/core/backoff.blood  let room = if wall > 0 { (std.i64.MAX - wall).to_u64() } else { std.i64.MAX.to_u64() }
+e5c0a8ff  src/queue.blood  priv fn less(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0 } }
+e15dccda  src/core/backoff.blood  if base > BACKOFF_CAP_NS { base = BACKOFF_CAP_NS; break }
+
+# The value is never used, or is always overwritten before it is read.
+0662516a  src/core/state.blood  shift(mut s, id, .Leased, attempt, run_at, 1)
+296b561b  src/core/state.blood  max_attempts, phase: .Ready, deadline: 1,
+dd8fb455  src/core/state.blood  shift(mut s, id, .Dead, attempt, run_at, 1)
+e5729d42  src/core/state.blood  shift(mut s, t.id, if spent { Phase.Dead } else { Phase.Ready }, t.attempt, run_at, 1)
+e70fc3ab  src/log/snapshot.blood  let job = durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 1 }
+2fce771c  src/core/state.blood  .Dead => { l.stats.dead += 1; l.dead.insert(due.id, false) },
+7bf8c184  src/core/state.blood  .Ready => { l.stats.ready += 1; l.line.insert(due, false) },
+af14a801  src/core/state.blood  if phase is .Leased { s.expiries.insert(Expiry { at: deadline, id: due.id }, false) }
+89d704f6  src/queue.blood  jobs: 0, live_bytes: 1, wal_bytes, free_bytes: 0, records: 0, refused_full: 0, compactions: 0,
+d78e4888  src/queue.blood  jobs: 0, live_bytes: 0, wal_bytes, free_bytes: 1, records: 0, refused_full: 0, compactions: 0,
+e65f645a  src/queue.blood  jobs: 1, live_bytes: 0, wal_bytes, free_bytes: 0, records: 0, refused_full: 0, compactions: 0,
+00cc41c9  src/log/recovery.blood  let good: u64 = 1
+0fa9e25e  src/log/recovery.blood  ()
+e2ddbb26  src/log/record.blood  out.push_u64_le(1)
+
+# Cannot happen: every lane and segment looked up there exists, and the state machine accepts its own records.
+5ac3eff8  src/log/snapshot.blood  let done = match s.lanes.get_view(q) { .Some(l) => l.stats.done, .None => 1 }
+8e7edaf2  src/log/recovery.blood  let _ = segments.pop() ?? 1
+dddf8a9e  src/queue.blood  ()
+
+# Only the position inside an error that nobody reads.
+1f015ae6  src/log/snapshot.blood  if r.at != r.end || lsn > durq.core.MAX_COUNT || next_id > durq.core.MAX_COUNT { fail Torn { at: 1 } }
+1f583ee5  src/log/snapshot.blood  if head.kind != T_SNAP_HEAD || r.u64(body)? != lsn { fail Torn { at: 1 } }
+d4cafc78  src/log/snapshot.blood  if b.len() < 4 { fail Torn { at: 1 } }
+
+# Refused by the next check instead, for another reason.
+12f054f2  src/log/snapshot.blood  if r.end - r.at <= 1 { fail Torn { at } }
+7e197437  src/log/snapshot.blood  if b.len() < 5 { fail Torn { at: 0 } }
+fe549860  src/log/snapshot.blood  if b.len() <= 4 { fail Torn { at: 0 } }
+bf02c8eb  src/log/recovery.blood  if segments.len() > 0 && segments[segments.len() - 1] >= durq.core.MAX_COUNT { fail Corrupt { file: segment_name(segments[segme...
+bf06b500  src/log/recovery.blood  if segments.len() > 1 && segments[segments.len() - 1] > durq.core.MAX_COUNT { fail Corrupt { file: segment_name(segments[segmen...
+
+# Job ids stay below 2^63, so none equals the bound.
+668d07b9  src/core/state.blood  s.expiries.for_each_range(.Unbounded, .Excluded(Expiry { at: mono, id: std.u64.MAX })) { k, _ =>
+
+# Slower, with the same result: it looks at more places, wakes more callers, or writes a file again.
+33196f8b  src/log/record.blood  if b[at + FRAME_HEAD] != T_BATCH && std.bytes.load_u32_le(b, at) != 17 { continue }
+b11d9f9e  src/log/record.blood  let at = b.len() - MARK + 2
+0aee7bdb  src/queue.blood  else if !heir { heir = false; wake.push_linear(move x) }
+50544fe8  src/log/recovery.blood  if stale.len() >= 0 {
+
+# Compacts one byte sooner.
+37f879db  src/queue.blood  && w.wal_bytes + s.batch.len() + durq.log.MARK >= tight_log(s, q.cfg)
+638b589e  src/queue.blood  let due = fits && (force || tight || w.wal_bytes + s.batch.len() >= limit)
+
+# Waits a nanosecond longer before it looks again.
+ef08abbe  src/queue.blood  while !std.sync.Shared.with(flag, { f => f.wait_timeout(60000000001) }) {}
+
+# A batch is never one byte.
+c9a94357  src/queue.blood  if job.bytes.len() > 1 { w.write(job.bytes, job.first)? }
+
+# Would need a batch marker that overlaps the end of a good record.
+a982ddfa  src/log/inspect.blood  if is_last && last_batch(bytes, at - 1) is .None { out.torn_tail = .Some("$name $end") } else { out.problems.push("$name $end") }
+
+# Extending writes no record, and its caller got the token only after the lease was durable.
+cd20d544.4  src/queue.blood  ()
+
+# Belongs to a planted bug, `trust-page-cache`.
+4b7e17c0  src/log/recovery.blood  ()
+4d189738.1  src/log/recovery.blood  ()

@@ -58,6 +58,13 @@ test "a slow commit goes in the bucket for its time" {
             assert g.commit_ns == limit && g.commits == 1
             for b in 0..10u64 { assert g.commit_buckets[b] == (if b == i { 1u64 } else { 0 }) }
         }
+        if i == 9 { continue }
+        provide { durq.SimDisk(), SlowClock(limit + 1) } {
+            let q = durq.Queue.open("/q", durq.Config {})?
+            defer q.abandon()
+            let _ = q.enqueue("q", [], durq.EnqueueOpts { run_at: .Some(0) })?
+            assert q.gauges().commit_buckets[i + 1] == 1
+        }
     }
 }
 
@@ -249,5 +256,24 @@ test "every blocking call waits for the disk" {
         let l = q.lease("q", 1, 1000000000)?
         q.ack(l[0].token)?
         assert settled(q) && q.gauges().records == 3 + 3 + 3 + 1 + 1 + 1 + 1
+    }
+}
+
+test "the log is compacted once it is four times the live data" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        let q = durq.Queue.open("/q", durq.Config { compact_min_bytes: 0, reserve_bytes: 1000 })?
+        defer q.abandon()
+        let _ = q.enqueue("q", [7u8 for _ in 0..335u64], durq.EnqueueOpts { run_at: .Some(0), max_attempts: 1000 })?
+        assert q.gauges().live_bytes == 400
+        let most: u64 = 0
+        while q.gauges().compactions == 0 {
+            most = q.gauges().wal_bytes
+            // A batch is judged without its own marker.
+            assert most <= 1600 + durq.log.MARK
+            for l in q.lease("q", 1, 1000000000)? { q.nack(l.token, .Some(0))? }
+        }
+        // Two more batches, each of a marker and one short record, would have passed it.
+        assert most > 1600 - 2 * (durq.log.MARK + 60)
+        assert q.gauges().wal_bytes == on_disk()?.0
     }
 }
