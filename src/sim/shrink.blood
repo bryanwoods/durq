@@ -53,6 +53,7 @@ pub fn canary_name(c: durq.core.Canary) -> str {
         .SalvageReissues => "salvage-reissues",
         .SalvageSilent => "salvage-silent",
         .LeaveAsleep => "leave-asleep",
+        .AnswerAhead => "answer-ahead",
     }
 }
 

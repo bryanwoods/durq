@@ -227,7 +227,7 @@ pub fn run_threads(p: ThreadPlan) -> Threads needs { std.tasks.Tasks, Pause } fa
         q.abandon()
         let events = durq.DiskCtl.events()
         // With a bug planted the log may not open again. The events are what matters then.
-        if !(p.canary is .None) { return Threads { calls: move calls, events: move events, after: [], failed, compactions, commits, stuck: stuck.load(.SeqCst) } }
+        if !(p.canary is .None | .AnswerAhead) { return Threads { calls: move calls, events: move events, after: [], failed, compactions, commits, stuck: stuck.load(.SeqCst) } }
         durq.DiskCtl.crash(p.seed)
         let again = durq.Queue.open(DIR, durq.Config {})?
         let after: Vec<(u64, u32, bool)> = []

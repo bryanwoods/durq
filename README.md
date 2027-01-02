@@ -196,7 +196,7 @@ We assume that a successful fsync (`F_FULLFSYNC` on macOS) makes data durable. A
 
 ### What holds
 
-**Durability.** Once an enqueue, lease, ack, nack, extend, retry or delete is acknowledged with a 2xx, its effect survives process crashes and power loss. The one exception is deliberate: a restart ends all leases, including extended ones.
+**Durability.** Once an enqueue, lease, ack, nack, extend, retry or delete is acknowledged with a 2xx, its effect survives process crashes and power loss. The same goes for whatever a read or a refusal showed, such as the counts in `stats` or a 409: no answer is given before the state behind it is durable. The one exception is deliberate: a restart ends all leases, including extended ones.
 
 **At-least-once delivery.** An acknowledged job is delivered until it is acked, exhausts its attempts, or is deleted. It may be delivered more than once. In particular, a worker that completes its work but crashes before acking will cause a redelivery, so handlers must be idempotent.
 
@@ -219,8 +219,6 @@ The exception is what the note does not cover. It is written after every commit 
 **Damage is not repaired.** durq keeps one copy of the log. `durq salvage` writes what is left of a damaged queue to a new directory and lists what is lost; it is never run automatically.
 
 ### What does not hold
-
-**Reads can run ahead of the disk.** `stats`, `dead`, `queues` and error responses such as 409 reflect in-memory state, which may include operations whose fsync is still in progress. A crash can undo what such a response showed. Successful writes do not have this property.
 
 **An unanswered request is indeterminate.** A timeout or dropped connection means the operation may or may not have taken effect.
 
@@ -250,7 +248,7 @@ A run is a pure function of its seed, so a failure can be replayed exactly and r
 
 Four TLA+ specifications, checked with TLC, describe group commit, the log with its snapshots and compaction, leases and keys, and the disk space kept free. A process crash or a power loss may come between any two disk calls, any call may fail, and a failed fsync may discard what it was asked to write. The properties include liveness: every caller is answered, recovery finishes, and every job ends. [spec/README.md](spec/README.md) describes them.
 
-Each specification is also checked with known bugs put back, 37 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
+Each specification is also checked with known bugs put back, 38 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
 
 The specifications are tied to the code by traces. The simulator records every disk call, answer and recovered state, and TLC checks that the specifications allow each one. This shows agreement on the runs that were traced, not in general.
 
@@ -308,6 +306,8 @@ Enqueue over HTTP, one 3-byte job per request, each client waiting for its respo
 | 16 | 2,016 | 7.9 ms | 10.0 ms | 15 ms |
 | 64 | 8,108 | 7.9 ms | 9.9 ms | 15 ms |
 | 180 | 20,798 | 8.3 ms | 16.9 ms | 47 ms |
+
+Reads and refusals take about 0.3 ms when nothing is being written. Otherwise they wait for the commit that covers what they show: with 16 clients mixing writes, reads and refusals, p50 is 4 ms for `stats` and 7 ms for a 409.
 
 The storage engine alone, one thread, 256-byte payloads:
 

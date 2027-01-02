@@ -212,7 +212,7 @@ priv fn metrics(q: Queue) -> str {
     }
     out.push("durq_commit_seconds_bucket{le=\"+Inf\"} ${g.commits}\ndurq_commit_seconds_sum ${seconds(g.commit_ns)}\ndurq_commit_seconds_count ${g.commits}\n")
     out.push("# HELP durq_queue_jobs jobs by queue and state\n# TYPE durq_queue_jobs gauge\n")
-    let all: Vec<(str, durq.core.Stats)> = q.queues() ?? []
+    let all: Vec<(str, durq.core.Stats)> = q.queues_now() ?? []
     for n in all {
         let name = label(n.0)
         for s in [("ready", n.1.ready), ("leased", n.1.leased), ("dead", n.1.dead)] {

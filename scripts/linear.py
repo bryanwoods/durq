@@ -9,7 +9,7 @@ The rules checked, which are the ones the README states:
   - Each request takes effect at one moment between its being sent and its being answered, or, if it
     was never answered, at one moment before the kill or not at all.
   - A kill may undo what was in memory only. What survives is a prefix of the order of effects, and it
-    includes everything up to the last write answered with a 2xx. Reads and refusals promise nothing.
+    includes everything up to the last answer, and everything a read or a refusal showed.
   - SIGTERM undoes nothing.
   - A restart ends every lease. Otherwise a lease ends at its deadline and not before.
 The server's clock readings are only known to lie within each request, so every time is an interval."""
@@ -163,6 +163,11 @@ def restart(s):
 # What the history so far allows is a set of pairs. First, the states a kill could leave, oldest first:
 # the last is the state now, and each carries the number of the unanswered request that made it, or 0.
 # Second, the requests that have taken effect but are not answered yet.
+def promises(op):
+    """Whether the answer shows the state. That the queue has failed does not."""
+    return op.status is not None and op.status != 503
+
+
 def perform(config, op):
     trail, had = config
     for path in step(trail[-1][0], op):
@@ -170,7 +175,7 @@ def perform(config, op):
         for s in path:
             if s != new[-1][0]:
                 new.append((s, 0))
-        if op.kind in WRITES and op.status is not None and op.status < 300:
+        if promises(op):
             new.append((new[-1][0], op.n))
         yield tuple(new), had | {op.n}
 
@@ -183,13 +188,13 @@ def settle(config, open_ops):
     for op in open_ops.values():
         if op.n not in had and op.status is not None and any(all(x == now for x in path) for path in step(now, op)):
             had = had | {op.n}
-            if op.kind in WRITES and op.status < 300:
+            if promises(op):
                 trail = trail + ((now, op.n),)
     return trail, had
 
 
 def answered(config, op):
-    """`op` has been answered. A write's 2xx means everything up to it is on disk."""
+    """`op` has been answered, so everything up to it is on disk."""
     trail, had = config
     for i, (s, n) in enumerate(trail):
         if n == op.n:

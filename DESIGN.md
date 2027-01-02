@@ -6,6 +6,8 @@
 2. The caller waits until its records are durable. One waiter leads: it writes and fsyncs everything staged so far. While it does, the next batch fills up.
 3. The leader wakes exactly the callers whose records are now durable, and one more to lead the next batch. Only now does anyone get an answer.
 
+Reads and refusals wait too, for everything staged when they looked, because their answers show it. Only `/metrics` does not wait.
+
 If a write or fsync fails, the queue is `Failed`. It refuses every call, and writes nothing more, until it is reopened. An fsync is never retried, because after a failure the kernel may already have dropped the data.
 
 ## Room on the disk

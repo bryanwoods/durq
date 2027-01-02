@@ -59,6 +59,8 @@ pub enum Canary {
     SalvageSilent,
     /// A commit from outside the leader wakes nobody. Only runs with many callers can show it.
     LeaveAsleep,
+    /// Answers reads and refusals before what they show is durable.
+    AnswerAhead,
 }
 
 pub struct Machine { pub state: State, pub canary: Canary }

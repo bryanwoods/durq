@@ -557,6 +557,10 @@ test "what is missing between records is counted exactly where it can be" {
         for _ in 0..80 { b.push(0) }
         durq.log.encode(mut b, .Lease { id: 1, attempt: 1 })
         assert given([(wal.clone(), b)])?.starts_with("1?r5/7@200 a=0 b=0 lost [] unnamed 0 missing 5 ")
+        // The next segment says how many are missing from the end of this one.
+        let b = log(1, [[add(1, "")]])
+        for _ in 0..80 { b.push(0) }
+        assert given([(wal.clone(), b), (durq.log.segment_name(3), log(3, [[add(3, "")]]))])?.starts_with("1?r1/3@200 3r0/2@200 a=0 b=0 lost [(2, 2)] unnamed 0 missing 1 ")
         // Doubtful jobs are listed in order.
         let b = log(1, [[add(40, ""), add(7, ""), add(23, ""), add(1, "")]])
         let f = durq.log.begin(mut b, 200)

@@ -19,7 +19,7 @@ VARIABLES
   cache,    \* records a read of the file would show
   stable,   \* records that would survive power loss
   clean,    \* records the page cache thinks it need not write again
-  acked,    \* the last record acknowledged to anybody
+  acked,    \* the last record acknowledged or shown to anybody
   outside,  \* a commit by somebody who does not lead, by `Queue.compact` or `Queue.commit`: "no", "writes" or "wrote"
   outsides, \* how often that has happened
   heir,     \* the caller woken to lead next, until it has looked. A set of one, or Nobody
@@ -44,6 +44,14 @@ Submit(c) ==
   /\ up /\ ~failed /\ at[c] = "out"
   /\ staged' = staged + 1 /\ lsn' = [lsn EXCEPT ![c] = staged + 1] /\ at' = [at EXCEPT ![c] = "staged"]
   /\ UNCHANGED <<taken, durable, cache, stable, clean, acked, leading, failed, up, faults, crashes, turn>>
+
+\* A read, or a request refused for what the state is. It adds nothing, but its answer shows everything
+\* staged so far, so it waits for that.
+Look(c) ==
+  /\ up /\ ~failed /\ at[c] = "out" /\ staged > durable
+  /\ IF Bug = "ReadAhead" THEN acked' = staged /\ UNCHANGED <<at, lsn>>
+     ELSE lsn' = [lsn EXCEPT ![c] = staged] /\ at' = [at EXCEPT ![c] = "staged"] /\ UNCHANGED acked
+  /\ UNCHANGED <<staged, taken, durable, cache, stable, clean, leading, failed, up, faults, crashes, turn>>
 
 \* Who is woken when `c` stops: everyone settled, and one more to lead next.
 Parked == {k \in Callers : at[k] = "parked"}
@@ -157,7 +165,7 @@ Recover ==
   /\ UNCHANGED <<at, lsn, leading, faults, crashes, turn>>
 
 Next ==
-  \/ \E c \in Callers : Submit(c) \/ Enter(c) \/ Take(c) \/ Append(c) \/ SyncOk(c) \/ Mark(c) \/ Fail(c) \/ HandOff(c)
+  \/ \E c \in Callers : Submit(c) \/ Look(c) \/ Enter(c) \/ Take(c) \/ Append(c) \/ SyncOk(c) \/ Mark(c) \/ Fail(c) \/ HandOff(c)
   \/ OutsideTake \/ OutsideMark \/ OutsideWake \/ Exit \/ Kill \/ PowerLoss \/ Recover
 
 Work(c) == Take(c) \/ Append(c) \/ SyncOk(c) \/ Mark(c) \/ HandOff(c)

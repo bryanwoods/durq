@@ -26,7 +26,7 @@ priv fn add(payload: [u8]) needs { durq.Disk, durq.Clock } fails { durq.IoError,
 
 priv fn segments() -> Vec<u64> needs { durq.Disk } fails { durq.IoError } { durq.log.survey(durq.Disk.list("/q")?).0 }
 
-priv fn opens() -> Result<u64, durq.log.Corrupt> needs { durq.Disk } fails { durq.IoError, durq.QueueFailed } {
+priv fn opens() -> Result<u64, durq.log.Corrupt> needs { durq.Disk, durq.Clock } fails { durq.IoError, durq.QueueFailed } {
     try {
         let q = durq.Queue.open("/q", small())?
         defer q.abandon()
@@ -38,7 +38,7 @@ priv fn opens() -> Result<u64, durq.log.Corrupt> needs { durq.Disk } fails { dur
 }
 
 /// The file a refusal names, if opening is refused.
-priv fn blamed() -> str needs { durq.Disk } fails { durq.IoError, durq.QueueFailed } {
+priv fn blamed() -> str needs { durq.Disk, durq.Clock } fails { durq.IoError, durq.QueueFailed } {
     match opens()? { .Err(e) => e.file, .Ok(_) => "" }
 }
 

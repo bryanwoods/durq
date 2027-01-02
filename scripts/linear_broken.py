@@ -7,13 +7,16 @@ import pathlib, shutil, subprocess, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 QUEUE, MACHINE, STATE = "src/queue.blood", "src/core/machine.blood", "src/core/state.blood"
 WAIT = "    q.wait(p.lsn)?\n"
+ELSE = " catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }\n"
 BUGS = {
     "a stale ack is accepted": (MACHINE, "if m.canary is .AcceptStaleAck && m.state", "if m.state"),
     "leases are not logged": (MACHINE, "if m.canary is .NoLeaseRecords && r", "if r"),
-    "an enqueue is answered before the commit": (QUEUE, "q.submit_enqueue(queue, payload, opts)?\n" + WAIT, "q.submit_enqueue(queue, payload, opts)?\n"),
-    "an ack is answered before the commit": (QUEUE, "q.submit_ack(t)?\n" + WAIT, "q.submit_ack(t)?\n"),
+    "an enqueue is answered before the commit": (QUEUE, "q.submit_enqueue(queue, payload, opts)" + ELSE + WAIT, "q.submit_enqueue(queue, payload, opts)" + ELSE),
+    "an ack is answered before the commit": (QUEUE, "q.submit_ack(t)" + ELSE + WAIT, "q.submit_ack(t)" + ELSE),
     "a repeated enqueue is answered before the first is durable":
-        (QUEUE, "q.submit_enqueue(queue, payload, opts)?\n" + WAIT, "q.submit_enqueue(queue, payload, opts)?\n    if p.value.is_new { q.wait(p.lsn)? }\n"),
+        (QUEUE, "q.submit_enqueue(queue, payload, opts)" + ELSE + WAIT, "q.submit_enqueue(queue, payload, opts)" + ELSE + "    if p.value.is_new { q.wait(p.lsn)? }\n"),
+    "a read is answered before what it shows is durable": (QUEUE, "s.m.stats(queue)) }\n    if failed { fail QueueFailed {} }\n    settle(q)?\n", "s.m.stats(queue)) }\n    if failed { fail QueueFailed {} }\n"),
+    "a refusal is answered before what it shows is durable": (QUEUE, "    if !(e is .TooLarge | .BadAttempts) { settle(q)? }\n", ""),
     "only the leader waits": (QUEUE, "if s.durable >= lsn { Role.Done }", "if s.durable >= lsn || s.leading { Role.Done }"),
     "extend does nothing": (MACHINE, "    m.state.set_deadline(t.id, at)\n}", "    let _ = at\n}"),
     "a crash on the last attempt gives another": (STATE, "if spent { Phase.Dead } else", "if spent && false { Phase.Dead } else"),

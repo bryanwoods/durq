@@ -66,6 +66,7 @@ BUGS = [
     ("ForgetBoot", "planted", "Storage", storage, STORAGE[0], "", "AckedIsDurable|NoteIsTrue"),
     ("TrustSnapshotName", "BUGS.md #5", "Storage", storage, STORAGE[0], "", "AckedIsDurable|NoteIsTrue"),
     ("AnswerEarly", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),
+    ("ReadAhead", "the README before it was fixed", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),
     ("AckBeforeSync", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),
     ("RetryFailedSync", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),
     ("TrustPageCache", "planted", "GroupCommit", dict(commit, MaxCrashes=2), *COMMIT, "AckedIsDurable"),

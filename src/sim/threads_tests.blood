@@ -104,9 +104,7 @@ impl verify.Model<S, A> for Oracle {
     fn check(_m: Self, _s: S, mut _broken: Vec<verify.FailureId>) {}
 }
 
-/// The history as `verify` wants it. Calls a failure cut off may have happened or not. When the queue
-/// failed, a refusal may have been judged against work that was then lost, which the README allows, so
-/// refusals and counts say nothing.
+/// The history as `verify` wants it. Calls a failure cut off may have happened or not.
 priv fn history(r: durq.sim.Threads) -> Vec<verify.Call<A>> {
     let out: Vec<verify.Call<A>> = []
     let last: u64 = 0
@@ -115,7 +113,7 @@ priv fn history(r: durq.sim.Threads) -> Vec<verify.Call<A>> {
         let a = A.Did { op: c.op, got: c.got }
         if c.got is .Unknown {
             if !(c.op is .Stats) { out.push(verify.Call.indeterminate<A>(c.thread.to_u16(), c.began, 0, move a)) }
-        } else if !(r.failed && c.got is .Refused | .Counts { .. }) {
+        } else {
             out.push(verify.Call.completed<A>(c.thread.to_u16(), c.began, c.ended, 0, move a))
         }
     }
@@ -215,6 +213,18 @@ test "callers that a compaction leaves asleep are noticed" {
         for seed in 0..600u64 {
             let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed, threads: 10, calls: 1, compacting: true, watch: true, canary: .LeaveAsleep })?
             if r.stuck { caught = true; break }
+        }
+        assert caught
+    }
+}
+
+/// The README once allowed reads and refusals to show what a crash then took back.
+test "an answer that shows what is not durable yet is noticed" {
+    provide { std.tasks.Tasks.Deterministic, durq.sim.FiberPause } {
+        let caught = false
+        for seed in 0..200u64 {
+            let r = durq.sim.run_threads(durq.sim.ThreadPlan { seed, watch: true, fail_after: .Some(seed % 12), canary: .AnswerAhead })?
+            if verify.spec<Oracle, S, A>(Oracle { bug: .None }).try_linearizable(history(r), .{ name: "ahead" }) is .Violated { .. } { caught = true; break }
         }
         assert caught
     }

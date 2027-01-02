@@ -472,10 +472,25 @@ pub fn Queue.refresh_free(q: Queue) needs { Disk } {
 }
 
 // ---- Blocking calls ----
+//
+// No answer is given before everything it shows is durable, be it a change, a read or a refusal. Otherwise
+// a crash could take back what somebody was told.
+
+/// Waits until everything staged so far is durable. Called after looking, so it covers what was seen.
+priv fn settle(q: Queue) needs { Disk, Clock } fails { QueueFailed } {
+    if q.cfg.canary is .AnswerAhead { return }
+    q.wait(q.mem.with { s => s.next_lsn })?
+}
+
+/// A refusal that may be given out.
+priv fn shown(q: Queue, e: durq.core.Reject) -> durq.core.Reject needs { Disk, Clock } fails { QueueFailed } {
+    if !(e is .TooLarge | .BadAttempts) { settle(q)? }
+    e
+}
 
 pub fn Queue.enqueue(q: Queue, queue: str, payload: [u8], opts: EnqueueOpts) -> Enqueued
     needs { Disk, Clock } fails { durq.core.Reject, QueueFailed } {
-    let p = q.submit_enqueue(queue, payload, opts)?
+    let p = q.submit_enqueue(queue, payload, opts) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
     q.wait(p.lsn)?
     move p.value
 }
@@ -489,41 +504,48 @@ pub fn Queue.lease(q: Queue, queue: str, max: u64, lease_ns: u64) -> Vec<durq.co
 
 pub fn Queue.ack(q: Queue, t: durq.core.Token)
     needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
-    let p = q.submit_ack(t)?
+    let p = q.submit_ack(t) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
     q.wait(p.lsn)?
     move p.value
 }
 
 pub fn Queue.nack(q: Queue, t: durq.core.Token, retry_ns: Option<u64>)
     needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
-    let p = q.submit_nack(t, retry_ns)?
+    let p = q.submit_nack(t, retry_ns) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
     q.wait(p.lsn)?
     move p.value
 }
 
 pub fn Queue.extend(q: Queue, t: durq.core.Token, by_ns: u64)
     needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
-    let p = q.submit_extend(t, by_ns)?
+    let p = q.submit_extend(t, by_ns) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
     q.wait(p.lsn)?
     move p.value
 }
 
 pub fn Queue.revive(q: Queue, id: u64, attempts: u32)
     needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
-    let p = q.submit_revive(id, attempts)?
+    let p = q.submit_revive(id, attempts) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
     q.wait(p.lsn)?
     move p.value
 }
 
 pub fn Queue.drop_job(q: Queue, id: u64)
     needs { Disk, Clock, Random } fails { durq.core.Reject, QueueFailed } {
-    let p = q.submit_drop(id)?
+    let p = q.submit_drop(id) catch { QueueFailed {} => fail QueueFailed {}, e => fail shown(q, e)? }
     q.wait(p.lsn)?
     move p.value
 }
 
 /// Every queue that has held a job, by name, with its counts.
-pub fn Queue.queues(q: Queue) -> Vec<(str, durq.core.Stats)> fails { QueueFailed } {
+pub fn Queue.queues(q: Queue) -> Vec<(str, durq.core.Stats)> needs { Disk, Clock } fails { QueueFailed } {
+    let out = q.queues_now()?
+    settle(q)?
+    move out
+}
+
+/// The same, including changes not yet durable. For metrics, which should not wait for the disk.
+pub fn Queue.queues_now(q: Queue) -> Vec<(str, durq.core.Stats)> fails { QueueFailed } {
     let (failed, out) = q.mem.with { s =>
         let names = s.m.state.lanes.keys()
         names.sort()
@@ -538,17 +560,18 @@ pub fn Queue.gauges(q: Queue) -> Gauges {
     q.mem.with { s => Gauges { jobs: s.m.state.jobs.len(), live_bytes: s.m.state.live_bytes, free_bytes: s.free, ..s.g } }
 }
 
-/// Counts as of now, including changes not yet durable.
-pub fn Queue.stats(q: Queue, queue: str) -> durq.core.Stats fails { QueueFailed } {
+pub fn Queue.stats(q: Queue, queue: str) -> durq.core.Stats needs { Disk, Clock } fails { QueueFailed } {
     let (failed, out) = q.mem.with { s => (s.failed is .Some(_), s.m.stats(queue)) }
     if failed { fail QueueFailed {} }
+    settle(q)?
     out
 }
 
 /// Up to `limit` dead jobs, lowest id first, starting after id `after`.
-pub fn Queue.dead(q: Queue, queue: str, after: u64, limit: u64) -> Vec<durq.core.Job> fails { QueueFailed } {
+pub fn Queue.dead(q: Queue, queue: str, after: u64, limit: u64) -> Vec<durq.core.Job> needs { Disk, Clock } fails { QueueFailed } {
     let (failed, out) = q.mem.with { s => (s.failed is .Some(_), s.m.state.dead_in(queue, after, limit)) }
     if failed { fail QueueFailed {} }
+    settle(q)?
     move out
 }
 
