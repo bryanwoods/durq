@@ -95,7 +95,7 @@ pub fn Queue.open(dir: str, move cfg: Config) -> Queue needs { Disk } fails { Io
     Disk.make_dir(dir)?
     let lock = Disk.lock("$dir/LOCK")?
     errdefer Disk.close(lock)
-    let r = durq.log.recover(dir, cfg.canary)?
+    let r = durq.log.recover(dir, cfg.reserve_bytes, cfg.canary)?
     let durq.log.Recovered { state, next_lsn, tail, tail_len, wal_bytes, snap_bytes } = move r
     let note = durq.log.Note.start(dir, next_lsn, durq.log.note_limit(cfg.reserve_bytes))
     Queue {
@@ -172,7 +172,8 @@ priv fn needed(s: Mem, cfg: Config, more: u64) -> u64 {
         // Recovery copies the last segment, then perhaps the snapshot: the next one or the one there.
         + std.num.max(std.num.max(s.tail_len, std.num.min(cfg.segment_bytes, log)), std.num.max(live, s.snap_bytes))
         + 4 * (s.batch.len() + more + durq.log.MARK)
-        + durq.log.note_limit(cfg.reserve_bytes)
+        // The note and the record of boots.
+        + 2 * durq.log.note_limit(cfg.reserve_bytes)
         + cfg.reserve_bytes
 }
 

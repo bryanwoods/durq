@@ -68,7 +68,7 @@ test "one damaged byte costs one job at most" {
     provide { durq.SimDisk(), durq.SimTime() } {
         fill([1u8])?
         for name in durq.Disk.list("/q")? {
-            if name == durq.log.NOTE { continue }
+            if name == durq.log.NOTE || name == durq.log.BOOT { continue }
             for at in 0..durq.Disk.read_all("/q/$name")?.len() {
                 let before = durq.DiskCtl.save()
                 durq.DiskCtl.rot("/q/$name", at)
@@ -446,7 +446,7 @@ test "a file cut anywhere loses no job silently" {
     provide { durq.SimDisk(), durq.SimTime() } {
         fill([1u8])?
         for name in durq.Disk.list("/q")? {
-            if name == durq.log.NOTE { continue }
+            if name == durq.log.NOTE || name == durq.log.BOOT { continue }
             let b = durq.Disk.read_all("/q/$name")?
             for len in 0..b.len() {
                 let before = durq.DiskCtl.save()

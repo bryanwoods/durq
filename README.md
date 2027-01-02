@@ -250,7 +250,7 @@ A run is a pure function of its seed, so a failure can be replayed exactly and r
 
 Four TLA+ specifications, checked with TLC, describe group commit, the log with its snapshots and compaction, leases and keys, and the disk space kept free. A process crash or a power loss may come between any two disk calls, any call may fail, and a failed fsync may discard what it was asked to write. The properties include liveness: every caller is answered, recovery finishes, and every job ends. [spec/README.md](spec/README.md) describes them.
 
-Each specification is also checked with known bugs put back, 35 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
+Each specification is also checked with known bugs put back, 37 in all, and must report every one. Model checking found three real defects. The most serious: after a crash while a segment was being created, a damaged log was refused once and then accepted on the next start, without the damaged jobs. Another: after a failed directory fsync and a restart, recovery could delete log segments that were still needed ([BUGS.md](BUGS.md), numbers 5, 7 and 8).
 
 The specifications are tied to the code by traces. The simulator records every disk call, answer and recovered state, and TLC checks that the specifications allow each one. This shows agreement on the runs that were traced, not in general.
 

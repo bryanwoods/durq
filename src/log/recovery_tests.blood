@@ -89,6 +89,7 @@ test "no single damaged byte ever goes unnoticed" {
             let newest = segments()?
             let tail = durq.log.segment_name(newest[newest.len() - 1])
             for name in durq.Disk.list("/q")? {
+                if name == durq.log.BOOT { continue }
                 let bytes = durq.Disk.read_all("/q/$name")?
                 let last = durq.log.last_batch(bytes, 0) ?? 0
                 for at in 0..bytes.len() {
@@ -266,8 +267,8 @@ test "a note that cannot be written stops nothing" {
     for fault in [durq.Fault.Append, .Sync, .SyncDropsData, .Open, .SyncDir] {
         provide { durq.SimDisk(), durq.SimTime() } {
             {
-                // The first call of each kind is for the new segment, the second for the note.
-                durq.DiskCtl.arm(fault, 1)
+                // The first call of each kind is for the boot, the next for the new segment, then comes the note.
+                durq.DiskCtl.arm(fault, if fault is .SyncDir { 1 } else { 2 })
                 let q = durq.Queue.open("/q", durq.Config {})?
                 defer q.abandon()
                 assert !durq.DiskCtl.disarm() && !q.gauges().note_ok
@@ -589,5 +590,39 @@ test "a marker left alone by a crash is trimmed" {
         replace(path, bytes)?
         assert opens()? == .Ok(1)
         assert durq.Disk.read_all(path)? == good
+    }
+}
+
+/// The header was being written when the power went, and all of it landed as garbage.
+test "a new segment with a garbage header is finished, whatever its length" {
+    for len in [0u64, 15, 16] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            {
+                let q = durq.Queue.open("/q", durq.Config {})?
+                defer q.abandon()
+                let _ = q.enqueue("a", [1u8], durq.EnqueueOpts {})?
+            }
+            durq.DiskCtl.restart()
+            let f = durq.Disk.open_append("/q/${durq.log.segment_name(2)}")?
+            durq.Disk.append(f, [7u8 for _ in 0..len])?
+            durq.Disk.sync(f)?
+            durq.Disk.close(f)
+            assert opens()? == .Ok(1)
+        }
+    }
+}
+
+test "a single file left from before a compaction is removed" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        {
+            let q = durq.Queue.open("/q", durq.Config {})?
+            defer q.abandon()
+            for _ in 0..3u64 { let _ = q.enqueue("a", [1u8], durq.EnqueueOpts {})? }
+            q.compact()?
+        }
+        durq.DiskCtl.restart()
+        let old = durq.log.snapshot_name(2)
+        durq.Disk.close(durq.Disk.open_append("/q/$old")?)
+        assert opens()? == .Ok(3) && !durq.Disk.list("/q")?.contains(old)
     }
 }

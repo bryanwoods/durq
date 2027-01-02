@@ -47,6 +47,12 @@ pub enum Canary {
     NoteBeforeSync,
     /// Open a log that ends before its note.
     IgnoreNote,
+    /// Removes the files a snapshot replaced without copying it first, whether or not the machine was restarted.
+    TrustAnyBoot,
+    /// Leaves files that came back after a crash until everything is copied.
+    KeepLeftovers,
+    /// Never records that the queue has run in this boot.
+    ForgetBoot,
     /// Salvage a job without skipping the attempts that missing records may have used.
     SalvageReissues,
     /// Salvage without saying which jobs are lost.

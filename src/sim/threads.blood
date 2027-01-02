@@ -74,6 +74,7 @@ pub layer SlowDisk(seed: u64): durq.Disk needs { durq.Disk, std.sys.Clock } {
     fn remove(path: str) fails { durq.IoError } { durq.Disk.remove(path)? }
     fn free(dir: str) -> u64 fails { durq.IoError } { durq.Disk.free(dir)? }
     fn sync_dir(dir: str) fails { durq.IoError } { durq.Disk.sync_dir(dir)? }
+    fn boot() -> str { durq.Disk.boot() }
     fn lock(path: str) -> durq.FileId fails { durq.IoError } { durq.Disk.lock(path)? }
 }
 

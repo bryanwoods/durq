@@ -1,0 +1,64 @@
+/// A record of which boot of the machine the queue last ran in.
+///
+/// If the fsync of a directory fails, a rename in it can be visible and yet lost when the power goes, so
+/// recovery copies a snapshot into place again before it removes what the snapshot replaced. That takes
+/// room. After a reboot what is visible is what is on disk, and the copy is not needed. Recovery relies on
+/// that only when it is short of room, in case a machine says it has booted when its disk cache lived on.
+///
+/// The record must be on disk before the queue renames anything. The last good frame counts.
+namespace durq.log
+
+pub const BOOT: str = "boot"
+pub const T_BOOT: u8 = 33
+
+/// The boot on record, or "", and how much of `b` is good.
+priv fn boot_in(b: [u8]) -> (str, u64) {
+    let (at, boot): (u64, str) = (0, "")
+    loop {
+        let next: Result<Frame, Torn> = try frame_at(b, at)
+        let .Ok(f) = next else { return (move boot, at) }
+        if f.kind != T_BOOT { return (move boot, at) }
+        let r = Fields.of(f)
+        let got: Result<str, Torn> = try r.text(b)
+        let .Ok(name) = got else { return (move boot, at) }
+        boot = move name
+        at = f.end
+    }
+}
+
+/// Whether the machine has been started again since the queue last ran here. No if that is not certain.
+pub fn rebooted(dir: str) -> bool needs { durq.Disk } {
+    let (last, _) = boot_in(durq.Disk.read_all("$dir/$BOOT") ?? [])
+    let now = durq.Disk.boot()
+    !last.is_empty() && !now.is_empty() && last != now
+}
+
+/// Records that the queue runs in this boot. Keeps the file under `limit`. A first record may be missing
+/// for lack of room: then the next start takes no boot for granted.
+pub fn note_boot(dir: str, limit: u64) needs { durq.Disk } fails { durq.IoError } {
+    let path = "$dir/$BOOT"
+    let b = durq.Disk.read_all(path) ?? []
+    let (last, good) = boot_in(b)
+    let now = durq.Disk.boot()
+    if last == now { return }
+    try {
+        let f = durq.Disk.open_append(path)?
+        defer durq.Disk.close(f)
+        let out: Vec<u8> = []
+        if !now.is_empty() {
+            let at = begin(mut out, T_BOOT)
+            put_bytes(mut out, std.bytes.of_str(now))
+            seal(mut out, at)
+        }
+        // Nothing can be read after a bad frame, and a boot that cannot be named leaves no record.
+        if good < b.len() || good + out.len() > limit || now.is_empty() { durq.Disk.truncate(f, 0)? }
+        durq.Disk.append(f, out)?
+        durq.Disk.sync(f)?
+    } catch {
+        durq.IoError { op, path: at, why } => {
+            // It may be visible and not on disk. Without it, the next start tries again.
+            if last.is_empty() { let _: Option<()> = try durq.Disk.remove(path) }
+            if !last.is_empty() || (durq.Disk.free(dir) ?? std.u64.MAX) >= limit { fail durq.IoError { op, path: at, why } }
+        },
+    }
+}

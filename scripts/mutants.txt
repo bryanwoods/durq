@@ -114,3 +114,6 @@ ebd5df39  src/log/salvage.blood  let (stop, next): (u64, Option<u64>) = match ne
 
 # The simulated disk does not need its directories made. scripts/salvage.py notices.
 2ef614d4  src/log/salvage.blood  ()
+
+# Only makes the filesystem give the room back sooner. The simulated disk does so at once.
+79e93808  src/log/recovery.blood  ()

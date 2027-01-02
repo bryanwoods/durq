@@ -30,10 +30,10 @@ pub fn shrink(seed: u64, keep: Vec<u64>, canary: durq.core.Canary, v: Violation,
     Shrunk { keep: best, runs }
 }
 
-pub const CANARIES: [durq.core.Canary; 17] = [
+pub const CANARIES: [durq.core.Canary; 20] = [
     .AckBeforeSync, .NoSegmentDirSync, .NoSnapshotDirSync, .RetryFailedSync, .AcceptStaleAck,
     .NoLeaseRecords, .SkipMiddleCorruption, .WallClockLeases, .TrustPageCache, .NoDiskReserve, .TrustTail,
-    .TrustSnapshotName, .DropHalfMade, .NoteBeforeSync, .IgnoreNote, .SalvageReissues, .SalvageSilent,
+    .TrustSnapshotName, .DropHalfMade, .NoteBeforeSync, .IgnoreNote, .TrustAnyBoot, .KeepLeftovers, .ForgetBoot, .SalvageReissues, .SalvageSilent,
 ]
 
 pub fn canary_name(c: durq.core.Canary) -> str {
@@ -47,6 +47,9 @@ pub fn canary_name(c: durq.core.Canary) -> str {
         .DropHalfMade => "drop-half-made",
         .NoteBeforeSync => "note-before-sync",
         .IgnoreNote => "ignore-note",
+        .TrustAnyBoot => "trust-any-boot",
+        .KeepLeftovers => "keep-leftovers",
+        .ForgetBoot => "forget-boot",
         .SalvageReissues => "salvage-reissues",
         .SalvageSilent => "salvage-silent",
     }

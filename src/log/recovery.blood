@@ -47,7 +47,8 @@ pub fn create_segment(dir: str, first: u64, canary: durq.core.Canary) -> durq.Fi
     f
 }
 
-pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Disk } fails { durq.IoError, Corrupt } {
+/// `reserve` is the room that should be left when recovery has copied what it must.
+pub fn recover(dir: str, reserve: u64, canary: durq.core.Canary) -> Recovered needs { durq.Disk } fails { durq.IoError, Corrupt } {
     let names = durq.Disk.list(dir)?
     for n in names { if n.ends_with(".tmp") { durq.Disk.remove("$dir/$n")? } }
     let (segments, snapshots) = survey(names)
@@ -152,6 +153,17 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
     }
     state.end_leases()
 
+    // Files the snapshot made redundant, if a crash interrupted their removal.
+    let stale = [segment_name(l) for l in segments.view_of()[0..start]]
+    for l in snapshots { if l != base { stale.push(snapshot_name(l)) } }
+    // They may be back from before a crash, in room that has been given away since. Then they go first.
+    if stale.len() > 0 && (durq.Disk.free(dir) ?? std.u64.MAX) < std.num.max(good, snapshot.len()) + reserve && (rebooted(dir) && !(canary is .KeepLeftovers) || canary is .TrustAnyBoot) {
+        for n in stale { durq.Disk.remove("$dir/$n")? }
+        durq.Disk.sync_dir(dir)?
+        stale.clear()
+    }
+    if !(canary is .ForgetBoot) || (durq.Disk.read_all("$dir/$BOOT") ?? []).len() == 0 { note_boot(dir, note_limit(reserve))? }
+
     let tail = if segments.len() == 0 {
         good = SEGMENT_HEAD
         wal_bytes = SEGMENT_HEAD
@@ -168,9 +180,6 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
         }
     }
     errdefer durq.Disk.close(tail)
-    // Files the snapshot made redundant, if a crash interrupted their removal.
-    let stale = [segment_name(l) for l in segments.view_of()[0..start]]
-    for l in snapshots { if l != base { stale.push(snapshot_name(l)) } }
     if stale.len() > 0 {
         // The rename that gave the snapshot its name may be visible and still be lost, if the fsync of the
         // directory failed and only the process restarted. Without it the log needs these files.

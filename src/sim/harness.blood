@@ -713,6 +713,7 @@ priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, 
         durq.DiskCtl.restart()
         if c.violation is .Some(_) { return .None }
     }
+    let room = squeeze(mut c)
     if how is .CrashTwice { seed, after } {
         durq.DiskCtl.cut_after(after, seed % 2 == 0)
         try { let q = durq.Queue.open(DIR, config(c))?; opened(c, q); q.abandon() } catch {
@@ -737,8 +738,39 @@ priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, 
         .Some(r) => if r.problems.len() > 0 { violate(mut c, "I7", r.problems[0]) },
         .None => violate(mut c, "I7", "inspect could not read the log"),
     }
+    if room is .Some(n) { durq.DiskCtl.resize(n); q.refresh_free() }
     if c.violation is .Some(_) { q.abandon(); return .None }
     .Some(move q)
+}
+
+/// Something else may have filled the disk while the queue was down, and files thought to be gone may be
+/// back. Leaves recovery the least it can do with, or up to the usual reserve more. Answers the size to go back to.
+priv fn squeeze(mut c: Run) -> Option<u64> needs { durq.Disk, durq.DiskCtl } {
+    if !c.climate.small_disk { return .None }
+    let free = durq.Disk.free(DIR) ?? 0
+    let here = durq.DiskCtl.save()
+    durq.DiskCtl.resize(std.u64.MAX)
+    let used = std.u64.MAX - (durq.Disk.free(DIR) ?? std.u64.MAX)
+    let (segments, snapshots) = durq.log.survey(durq.Disk.list(DIR) ?? [])
+    let base = if snapshots.len() > 0 { snapshots[snapshots.len() - 1] } else { 1 }
+    let (old, tail, snap): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..segments.len() {
+        let n = (durq.Disk.read_all("$DIR/${durq.log.segment_name(segments[i])}") ?? []).len()
+        if i + 1 < segments.len() && segments[i + 1] <= base { old += n }
+        tail = n
+    }
+    for l in snapshots {
+        let n = (durq.Disk.read_all("$DIR/${durq.log.snapshot_name(l)}") ?? []).len()
+        if l == base { snap = n } else { old += n }
+    }
+    // A record of the boot and a header go with the copies.
+    let least = if old > 0 && durq.log.rebooted(DIR) { tail + 64 - std.num.min(tail + 64, old) } else if old > 0 { std.num.max(tail, snap) + 64 } else { tail + 64 }
+    let left = least + durq.core.mix(c.hash, 7) % RESERVE
+    durq.DiskCtl.restore(move here)
+    if free <= left { return .None }
+    durq.DiskCtl.resize(used + left)
+    note(mut c, "    the disk has room for $left bytes")
+    .Some(used + free)
 }
 
 /// The recovered state must be the model's state after exactly the records that survived, and every

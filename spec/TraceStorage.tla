@@ -23,6 +23,7 @@ Call == CASE pc \in {"create", "snapopen", "tailopen", "copyopen"} -> "create"
           [] pc = "drop" -> (IF Replaced(next) # {} THEN "remove" ELSE "sync_dir")
           [] pc = "stale" -> (IF StaleSegs \cup StaleSnaps # {} THEN (IF todo \in {"safe", "stale-sync"} \/ base = 1 THEN "remove" ELSE "none")
                               ELSE IF todo = "stale-sync" THEN "sync_dir" ELSE "none")
+          [] pc = "earlydrop" -> (IF StaleSegs \cup StaleSnaps # {} THEN "remove" ELSE "sync_dir")
           [] pc = "down" -> (IF Tmps # {} \/ (HalfMade /\ DropsHalfMade) THEN "remove" ELSE "none")
           [] OTHER -> "none"
 
@@ -40,8 +41,8 @@ Refused == (E.e \in {"append", "sync"} => E.p \in Name) /\ UNCHANGED disk
 DiskCall ==
   /\ E.e \in {"create", "append", "sync", "rename", "remove", "sync_dir"} /\ Call = E.e
   /\ CASE E.how = "ok" -> Step /\ Did
-       [] E.how = "drop" -> Fail /\ Did
-       [] E.how = "fail" -> Fail /\ (IF E.e = "append" THEN Did ELSE Refused)
+       [] E.how = "drop" -> UNCHANGED ran /\ Fail /\ Did
+       [] E.how = "fail" -> UNCHANGED ran /\ Fail /\ (IF E.e = "append" THEN Did ELSE Refused)
   /\ i' = i + 1
 
 Power ==
@@ -51,16 +52,16 @@ Power ==
        /\ DOMAIN n = DOMAIN E.disk
        /\ \A x \in DOMAIN n : E.disk[x] \in Torn(files[n[x]])
        /\ PowerLossTo(keep, [f \in Range(n) |-> E.disk[CHOOSE x \in DOMAIN n : n[x] = f]])
-  /\ Forget /\ NoteLost /\ note' = E.note
-Killed == E.e = "kill" /\ i' = i + 1 /\ Kill
+  /\ Forget /\ NoteLost /\ note' = E.note /\ ran' = (IF ran = "same" THEN "old" ELSE ran)
+Killed == E.e = "kill" /\ i' = i + 1 /\ Kill /\ UNCHANGED ran
 \* The note is written and synced between the steps of the log. A write that failed left it as it was, or
 \* empty, and ended the notes of that run.
 Noting ==
-  /\ E.e = "note" /\ i' = i + 1 /\ WriteNote /\ note' = E.lsn
+  /\ E.e = "note" /\ i' = i + 1 /\ WriteNote /\ note' = E.lsn /\ UNCHANGED ran
 \* When the queue opens it makes the note's name durable. Nothing else is waiting for that.
 NoteDir == E.e = "sync_dir" /\ At("open") /\ dirops = <<>> /\ i' = i + 1 /\ UNCHANGED vars
-Told == E.e = "told" /\ i' = i + 1 /\ AnswerTo(E.lsn)
-Open2 == E.e = "opened" /\ i' = i + 1 /\ Opened /\ next = E.next
+Told == E.e = "told" /\ i' = i + 1 /\ AnswerTo(E.lsn) /\ UNCHANGED ran
+Open2 == E.e = "opened" /\ i' = i + 1 /\ Opened /\ next = E.next /\ UNCHANGED ran
 
 \* How many records the next batch has, as far as the trace tells.
 RECURSIVE Ahead(_, _)
@@ -71,11 +72,11 @@ Ahead(j, n) ==
 \* Steps that touch no disk. They are taken only when a disk call is next, or the queue opens.
 Silent ==
   /\ i' = i
-  /\ \/ /\ E.e \in {"create", "append"} /\ At("idle")
+  /\ \/ /\ E.e \in {"create", "append"} /\ At("idle") /\ UNCHANGED ran
         /\ \/ \E roll \in {r \in {TRUE, FALSE} : r => Len(files[tail].cache) > 1} : Begin(Ahead(i, 6), roll)
            \/ E.e = "create" /\ BeginCompact
-     \/ E.e # "note" /\ WriteNote /\ note' \in {note, 0}
-     \/ Call = "none" /\ pc \in {"down", "read", "stale"} /\ E.e \notin {"power", "kill"} /\ Step
+     \/ E.e # "note" /\ WriteNote /\ note' \in {note, 0} /\ UNCHANGED ran
+     \/ Call = "none" /\ pc \in {"down", "read", "stale", "early", "record"} /\ E.e \notin {"power", "kill"} /\ Step
 
 TraceInit == Init /\ k \in DOMAIN Traces /\ i = 1
 TraceNext == i <= Len(Trace) /\ UNCHANGED k /\ (DiskCall \/ Noting \/ NoteDir \/ Power \/ Killed \/ Told \/ Open2 \/ Silent) /\ PrintT(<<"AT", k, i'>>)

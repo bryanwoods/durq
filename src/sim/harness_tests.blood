@@ -11,8 +11,12 @@ test "seeds pass, and a seed always gives the same run" {
 test "every canary is caught within 200 seeds" {
     for c in durq.sim.CANARIES {
         let caught = false
-        for seed in 0..200u64 {
-            if durq.sim.run(seed, durq.sim.first(1500), c, false).violation is .Some(_) { caught = true; break }
+        // Some need a disk that is short of room and two failures in the right order.
+        for steps in [1500u64, 4000] {
+            for seed in 0..200u64 {
+                if caught { break }
+                caught = durq.sim.run(seed, durq.sim.first(steps), c, false).violation is .Some(_)
+            }
         }
         if !caught { std.test.fail_msg("missed ${durq.sim.canary_name(c)}") }
     }

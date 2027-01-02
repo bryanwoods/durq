@@ -35,6 +35,7 @@ VARIABLES
   got,      \* recovery: the records it found, {0} before it has looked
   note,     \* the note of how far the log is durable, as reads show it: every record before this. 0 for none
   noted,    \* what the note may say after the power goes, besides nothing
+  ran,      \* the boot the queue last ran in, by its own record: "same" as now, "old", or "none" if there is no record
   cut,      \* damage has reached the end of the log since the queue was last open
   crashes, faults, compactions, rots
 
@@ -42,7 +43,7 @@ disk == <<files, live, dur, dirops>>
 side == <<note, noted, cut>>
 counts == <<crashes, faults, compactions, rots>>
 prog == <<pc, todo, tail, next, batch, synced, acked, base, torn, good, got>>
-vars == <<disk, prog, counts, side>>
+vars == <<disk, prog, counts, side, ran>>
 
 X == <<"X", 0>>
 None == {0}
@@ -182,7 +183,7 @@ Init ==
   /\ pc = "down" /\ todo = "none" /\ tail = 0 /\ next = 1 /\ batch = 0 /\ synced = 1 /\ acked = 1
   /\ base = 1 /\ torn = TRUE /\ good = 0 /\ got = None
   /\ crashes = 0 /\ faults = 0 /\ compactions = 0 /\ rots = 0
-  /\ note = 0 /\ noted = {} /\ cut = FALSE
+  /\ note = 0 /\ noted = {} /\ cut = FALSE /\ ran = "none"
 
 \* A batch of k records is taken and the leader starts to write it, in a new segment if `roll`.
 MustRoll(k) == Len(files[tail].cache) > 1 /\ Len(files[tail].cache) + k > SegItems
@@ -283,8 +284,9 @@ Read ==
   /\ LET r == Look IN
      IF ~r.ok \/ (Bug # "IgnoreNote" /\ r.lsn < note) THEN Goto("refused") /\ UNCHANGED <<next, good, got, tail, todo>>
      ELSE /\ next' = r.lsn /\ good' = r.good /\ got' = r.recs
-          /\ IF Names("wal") = {} THEN Goto("create") /\ todo' = "stale" /\ UNCHANGED tail
-             ELSE Goto("tailopen") /\ tail' = live[Wal(Max(Names("wal")))] /\ UNCHANGED todo
+          /\ Goto("early")
+          /\ IF Names("wal") = {} THEN todo' = "stale" /\ UNCHANGED tail
+             ELSE tail' = live[Wal(Max(Names("wal")))] /\ UNCHANGED todo
   /\ UNCHANGED <<batch, synced, acked, base, torn>> /\ Same
 
 Last == Max(Names("wal"))
@@ -311,6 +313,24 @@ StaleSnaps == {Snap(n) : n \in {m \in Names("snap") : m # base}}
 \* `todo` is "stale-sync" once something has been removed, or "safe" once the snapshot has been
 \* copied into place again. The rename that named it may be visible and yet lost, if its directory fsync failed
 \* and only the process restarted.
+\* If room is short, the files the snapshot replaces go before anything is copied. That is safe only if no
+\* rename since the last boot can be visible and yet lost, so only if the queue has not run in this boot.
+Early ==
+  /\ At("early") /\ UNCHANGED disk
+  /\ \/ Goto("record")
+     \/ (ran = "old" \/ Bug = "TrustAnyBoot") /\ StaleSegs \cup StaleSnaps # {} /\ Goto("earlydrop")
+  /\ UNCHANGED <<todo, tail, next, batch, synced, acked, base, torn, good, got>> /\ Same
+EarlyDrop ==
+  /\ At("earlydrop")
+  /\ IF StaleSegs \cup StaleSnaps # {} THEN (\E n \in StaleSegs \cup StaleSnaps : Remove(n)) /\ UNCHANGED pc
+     ELSE SyncDir({tail}) /\ Goto("record")
+  /\ UNCHANGED <<todo, tail, next, batch, synced, acked, base, torn, good, got>> /\ Same
+\* Written and synced before anything is created or renamed. If that fails the record is emptied instead.
+Record ==
+  /\ At("record") /\ UNCHANGED disk
+  /\ ran' \in (IF Bug = "ForgetBoot" THEN {IF ran = "none" THEN "same" ELSE ran} ELSE {"same", "none"})
+  /\ Goto(IF Names("wal") = {} THEN "create" ELSE "tailopen")
+  /\ UNCHANGED <<todo, tail, next, batch, synced, acked, base, torn, good, got>> /\ Same
 StaleStep ==
   /\ At("stale")
   /\ IF StaleSegs \cup StaleSnaps # {}
@@ -341,17 +361,18 @@ Opened ==
   /\ At("open") /\ synced' = next /\ acked' = next /\ got' = None /\ base' = 1 /\ torn' = TRUE /\ good' = 0
   /\ Goto("idle") /\ UNCHANGED <<disk, todo, tail, next, batch>> /\ UNCHANGED counts /\ cut' = FALSE /\ UNCHANGED <<note, noted>>
 
-Step ==
+Move ==
   \/ Create \/ WriteHead \/ HeadSync \/ HeadDir \/ AppendBatch \/ SyncBatch \/ WriteNote
   \/ SnapOpen \/ SnapWrite \/ SnapSync \/ SnapName \/ SnapDir \/ Drop
-  \/ Clean \/ Pick \/ Read \/ TailOpen \/ TailWrite \/ TailSync \/ TailName \/ TailDir
+  \/ Clean \/ Pick \/ Read \/ Early \/ EarlyDrop \/ TailOpen \/ TailWrite \/ TailSync \/ TailName \/ TailDir
   \/ StaleStep \/ CopyOpen \/ CopyWrite \/ CopySync \/ CopyName \/ CopyDir \/ Opened
+Step == Record \/ (UNCHANGED ran /\ Move)
 
 \* ---- What goes wrong ----
 
 Calls == {"create", "head", "headsync", "headdir", "append", "sync", "snapopen", "snapwrite", "snapsync",
           "snapname", "snapdir", "drop", "down", "tailopen", "tailwrite", "tailsync", "tailname", "taildir",
-          "stale", "copyopen", "copywrite", "copysync", "copyname", "copydir"}
+          "stale", "copyopen", "copywrite", "copysync", "copyname", "copydir", "earlydrop", "record"}
 Written == CASE pc = "head" -> <<<<"H", next>>>> [] pc = "append" -> BatchItems
              [] pc = "snapwrite" -> <<<<"S", next>>>> [] pc = "copywrite" -> <<<<"S", base>>>> [] pc = "tailwrite" -> SubSeq(Parts(Last), 1, good)
              [] OTHER -> <<>>
@@ -369,6 +390,7 @@ Fail ==
         /\ files' = [files EXCEPT ![Target] = [@ EXCEPT !.pend = <<>>]] /\ UNCHANGED <<live, dur, dirops>>
      \/ /\ \/ pc \in {"headdir", "snapdir", "taildir", "copydir"}
            \/ At("drop") /\ Replaced(next) = {}
+           \/ At("earlydrop") /\ StaleSegs \cup StaleSnaps = {}
            \/ At("stale") /\ StaleSegs \cup StaleSnaps = {} /\ todo = "stale-sync"
         /\ dirops' = <<>> /\ UNCHANGED <<live, dur, files>>
   /\ IF Bug = "RetryFailedSync" /\ pc = "sync" THEN UNCHANGED pc ELSE Goto("failed")
@@ -418,8 +440,11 @@ Rot ==
                /\ Newest(n) /\ Spoil(n, SubSeq(s, 1, k - 1) \o t) /\ cut' = TRUE
   /\ UNCHANGED <<live, dur, dirops, prog, crashes, faults, compactions, note, noted>>
 
-Next == (\E k \in 1..MaxBatch : Begin(k, At("idle") /\ MustRoll(k))) \/ BeginCompact \/ Answer \/ Step \/ Fail \/ PowerLoss \/ Kill \/ Rot
-Spec == Init /\ [][Next]_vars /\ WF_vars(Step) /\ WF_vars(Answer)
+Next ==
+  \/ Step
+  \/ UNCHANGED ran /\ ((\E k \in 1..MaxBatch : Begin(k, At("idle") /\ MustRoll(k))) \/ BeginCompact \/ Answer \/ Fail \/ Kill \/ Rot)
+  \/ PowerLoss /\ ran' = (IF ran = "same" THEN "old" ELSE ran)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Step) /\ WF_vars(UNCHANGED ran /\ Answer)
 
 ---------------------------------------------------------------------------
 (* What must hold. *)

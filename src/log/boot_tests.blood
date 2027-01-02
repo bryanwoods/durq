@@ -1,0 +1,122 @@
+namespace durq.log.boot_tests
+
+priv fn size() -> u64 needs { durq.Disk } { (durq.Disk.read_all("/q/boot") ?? []).len() }
+
+test "the record tells this boot from an earlier one" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        // Without a record nothing is certain.
+        assert !durq.log.rebooted("/q")
+        durq.log.note_boot("/q", 60)?
+        let one = size()
+        assert one > 0 && !durq.log.rebooted("/q")
+        // Once per boot.
+        durq.log.note_boot("/q", 60)?
+        assert size() == one
+        durq.DiskCtl.restart()
+        assert !durq.log.rebooted("/q")
+        durq.Disk.sync_dir("/q")?
+        durq.DiskCtl.crash(1)
+        assert durq.log.rebooted("/q")
+        durq.log.note_boot("/q", 2 * one)?
+        assert size() == 2 * one && !durq.log.rebooted("/q")
+        // It survives the next crash without another sync_dir, and starts over rather than grow past the limit.
+        durq.DiskCtl.crash(2)
+        assert size() == 2 * one && durq.log.rebooted("/q")
+        durq.log.note_boot("/q", 2 * one)?
+        assert size() == one && !durq.log.rebooted("/q")
+    }
+}
+
+test "what follows a bad frame is not added to" {
+    provide { durq.SimDisk(), durq.SimTime() } {
+        durq.Disk.make_dir("/q")?
+        durq.log.note_boot("/q", 1000)?
+        durq.Disk.sync_dir("/q")?
+        let one = size()
+        durq.DiskCtl.crash(1)
+        let f = durq.Disk.open_append("/q/boot")?
+        durq.Disk.append(f, [1u8, 2, 3])?
+        durq.Disk.close(f)
+        assert durq.log.rebooted("/q")
+        durq.log.note_boot("/q", 1000)?
+        assert size() == one && !durq.log.rebooted("/q")
+        // A frame of another kind is none of ours.
+        let b = durq.Disk.read_all("/q/boot")?
+        let at = durq.log.begin(mut b, durq.log.T_NOTE)
+        durq.log.seal(mut b, at)
+        let f = durq.Disk.open_append("/q/boot")?
+        durq.Disk.append(f, b.view_of()[one..b.len()])?
+        durq.Disk.close(f)
+        assert !durq.log.rebooted("/q")
+        durq.Disk.remove("/q/boot")?
+        let f = durq.Disk.open_append("/q/boot")?
+        durq.Disk.append(f, [0u8; 40])?
+        durq.Disk.close(f)
+        durq.DiskCtl.crash(3)
+        assert !durq.log.rebooted("/q")
+    }
+}
+
+test "a boot that cannot be recorded stops the queue, unless room is short and it is the first" {
+    for fault in [durq.Fault.Append, .Sync, .Open] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            durq.Disk.make_dir("/q")?
+            durq.DiskCtl.arm(fault, 0)
+            assert (try durq.log.note_boot("/q", 1000)) is .Err(_)
+            durq.DiskCtl.resize(5)
+            durq.DiskCtl.arm(fault, 0)
+            durq.log.note_boot("/q", 1000)?
+            let _ = durq.DiskCtl.disarm()
+            durq.DiskCtl.resize(std.u64.MAX)
+            durq.log.note_boot("/q", 1000)?
+            durq.Disk.sync_dir("/q")?
+            durq.DiskCtl.crash(1)
+            // The record there speaks of an earlier boot. Going on would make it a lie.
+            durq.DiskCtl.resize(5)
+            durq.DiskCtl.arm(fault, 0)
+            assert (try durq.log.note_boot("/q", 1000)) is .Err(_)
+        }
+    }
+}
+
+priv fn roomy(canary: durq.core.Canary) -> durq.Config { durq.Config { segment_bytes: 4000, compact_min_bytes: 1000000, reserve_bytes: 400, canary } }
+
+/// The files a compaction replaced come back, into room that is no longer there.
+test "files that come back after a crash do not keep the queue from opening" {
+    for canary in [durq.core.Canary.None, .KeepLeftovers] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            {
+                let q = durq.Queue.open("/q", roomy(canary))?
+                defer q.abandon()
+                for i in 0..20u64 { let _ = q.enqueue("a", [i.to_u8(); 100], durq.EnqueueOpts {})? }
+                // The new segment, the snapshot's name, the removals.
+                durq.DiskCtl.arm(.SyncDirDropsData, 2)
+                assert (try q.compact()) is .Err(_)
+            }
+            durq.DiskCtl.crash(1)
+            let (segments, snapshots) = durq.log.survey(durq.Disk.list("/q")?)
+            assert segments == [1u64, 21] && snapshots == [21u64]
+            durq.DiskCtl.resize(std.u64.MAX)
+            let used = std.u64.MAX - durq.Disk.free("/q")?
+            durq.DiskCtl.resize(used + 10)
+            let opened: Option<durq.Queue> = try durq.Queue.open("/q", roomy(canary))
+            if move opened is .Some(q) {
+                defer q.abandon()
+                assert canary is .None && q.stats("a")?.ready == 20
+            } else { assert canary is .KeepLeftovers }
+        }
+    }
+}
+
+test "room for the record is short only below the limit" {
+    for (free, stops) in [(1000u64, true), (999, false)] {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            durq.Disk.make_dir("/q")?
+            durq.DiskCtl.resize(free)
+            durq.DiskCtl.arm(.Sync, 0)
+            assert ((try durq.log.note_boot("/q", 1000)) is .Err(_)) == stops
+            assert !durq.Disk.list("/q")?.contains("boot")
+        }
+    }
+}

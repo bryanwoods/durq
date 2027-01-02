@@ -16,12 +16,16 @@ Filling the disk would fail the queue and leave recovery no space to work in. So
 - that compaction's snapshot, next to the old one
 - one oversized batch, as when every lease runs out together
 - recovery's copies of the last segment and, if files it replaces are still there, of the snapshot
-- the note of how far the log is durable, up to 4 KiB
+- the note of how far the log is durable and the record of boots, up to 4 KiB each
 - a fixed reserve
 
 It adds up to about 3.5 times the live data just after a compaction. A compaction never starts unless it fits.
 
-One case is not covered. If the fsync of the directory fails after old files were removed, a power loss can bring those files back, into space the filesystem had reported free. Recovery may then lack room, and the queue does not start until some is freed. No job is lost.
+If the fsync of the directory fails after old files were removed, a power loss can bring those files back, into space the filesystem had reported free. Recovery then lacks room for its copies, so it removes those files first. That is safe only if the snapshot that replaces them is on disk under its name, and after a failed fsync a name can be visible without being on disk. After a reboot, what is visible is what is on disk. So the file `boot` records the machine's boot id before recovery creates or renames anything, and recovery takes this way only if the id has changed.
+
+- **Only when room is short.** A sandbox or virtual machine may report a new boot while the host's cache lived on. In every other case recovery copies the snapshot first, as before.
+- **Linux only.** On macOS, and where there is no boot id, the queue does not start until some space is freed. No job is lost. The same holds if the first record could not be written for lack of room.
+- **After running an older version.** That version does not update the record. If it ran in this boot, its directory fsync failed, and room is now short, the record misleads recovery, and a power loss could then lose the snapshot.
 
 ## Keys
 
@@ -34,6 +38,7 @@ An enqueue can carry a key. While a job with that key exists in the queue, the s
 | `wal-<first record>.seg` | 16-byte header, then batches: a marker holding its own file offset and first record number, then records. Everything is framed as length, CRC-32C, type, body |
 | `snap-<record>.snap` | every live job before that record, with a CRC over the whole file |
 | `durable` | how far the log is known to be durable |
+| `boot` | which boot of the machine the queue last ran in |
 | `LOCK` | held while the directory is open |
 
 A new segment's header and name are made durable before any record goes in. So a bad record can be an unfinished write only in the last segment.
@@ -110,29 +115,32 @@ After every step the queue's answer is compared with the model's. After every cr
 
 ### Planted bugs
 
-A simulator that finds nothing proves nothing, so `durq sim --canaries` plants seventeen known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
+A simulator that finds nothing proves nothing, so `durq sim --canaries` plants twenty known bugs and requires each to be caught. Each runs twice: once normally, and once comparing only answers and files, so that peeking at internal state cannot do the catching.
 
 Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same both ways. The note now also catches some of what the bugs in recovery let through, so fewer seeds catch those than before there was one.
 
 | Planted bug | Seeds that caught it | Broke, judging by answers only |
 |---|---|---|
-| Answer before the fsync | 199 | I1 |
-| Don't fsync the directory after creating a segment | 189 | I1 |
-| Don't fsync the directory after renaming a snapshot | 68 | I1 |
-| Retry a failed fsync and carry on | 111 | I1 |
+| Answer before the fsync | 199 | I1, I7 |
+| Don't fsync the directory after creating a segment | 186 | I1, I7 |
+| Don't fsync the directory after renaming a snapshot | 66 | I1, I7 |
+| Retry a failed fsync and carry on | 110 | I1, I7 |
 | Accept a stale ack | 200 | I2 |
-| Don't log leases | 200 | I1, I4 |
-| Skip damage in the middle of the log | 99 | I7 |
-| Time leases by the wall clock | 200 | I1, I2, I3, I4, I5 |
-| Truncate the tail in place after a failed fsync | 117 | I1 |
-| Keep no room free on the disk | 28 | I1, I9 |
-| Trust a bad tail even when later batches follow it | 57 | I7 |
-| Trust a snapshot's name after a failed directory fsync | 15 | I1 |
-| Delete a half-created segment before reading the one behind it | 27 | I7 |
-| Note a batch as durable before its fsync | 68 | I1 |
-| Ignore the note | 91 | I7 |
-| Salvage without skipping attempts | 78 | I7 |
-| Salvage without listing lost jobs | 86 | I7 |
+| Don't log leases | 200 | I1, I4, I7 |
+| Skip damage in the middle of the log | 97 | I7 |
+| Time leases by the wall clock | 200 | I1, I2, I3, I4, I5, I7 |
+| Truncate the tail in place after a failed fsync | 117 | I1, I7 |
+| Keep no room free on the disk | 25 | I1, I9 |
+| Trust a bad tail even when later batches follow it | 59 | I7 |
+| Trust a snapshot's name after a failed directory fsync | 17 | I1 |
+| Delete a half-created segment before reading the one behind it | 46 | I1, I7 |
+| Note a batch as durable before its fsync | 75 | I1 |
+| Ignore the note | 95 | I7 |
+| Keep files that came back until all is copied, with no room | 42 | I1 |
+| Remove them first in any boot | 11 | I1 |
+| Never record the boot | 12 | I1, I7 |
+| Salvage without skipping attempts | 79 | I7 |
+| Salvage without listing lost jobs | 87 | I7 |
 
 ## Not checked
 

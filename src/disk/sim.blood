@@ -41,10 +41,8 @@ pub struct SimImage {
     priv changes: u64,
     /// How many bytes of files fit.
     priv capacity: u64,
-    /// Bytes of removed files that a crash brought back because their removal was lost for good. They
-    /// return into space that was reported free. No program could allow for that, so from then on they
-    /// have room of their own.
-    priv returned: u64,
+    /// How often the power has gone.
+    priv boots: u64,
     /// One JSON object per change to the disk, and whatever the harness adds. See spec/README.md.
     priv recording: bool,
     priv events: Vec<str>,
@@ -86,7 +84,7 @@ pub shareable service DiskCtl {
 priv fn image_new() -> std.sync.Shared<std.sync.Mutex<SimImage>> {
     std.sync.Shared.new_mutex(SimImage {
         inodes: [], live: Map.new(), durable: Map.new(), dir_ops: [], open: [], locked: .None,
-        armed: .None, cut: .None, off: false, changes: 0, capacity: std.u64.MAX, returned: 0, recording: false, events: [],
+        armed: .None, cut: .None, off: false, changes: 0, capacity: std.u64.MAX, boots: 0, recording: false, events: [],
     })
 }
 
@@ -148,8 +146,7 @@ priv fn fires(mut d: SimImage, f: Fault) -> bool {
 priv fn room(d: SimImage) -> u64 {
     let used: u64 = 0
     for i in d.live.values_view() { used += d.inodes[i].live.len() }
-    let all = if d.returned > std.u64.MAX - d.capacity { std.u64.MAX } else { d.capacity + d.returned }
-    if used >= all { 0 } else { all - used }
+    if used >= d.capacity { 0 } else { d.capacity - used }
 }
 
 priv fn inode(d: SimImage, f: FileId, op: str) -> u64 fails { IoError } {
@@ -204,16 +201,12 @@ priv fn lose_power(mut d: SimImage, seed: u64) {
         d.inodes[i].live = d.inodes[i].durable.clone()
     }
     let ops = std.mem.take(mut d.dir_ops)
-    // A removal not synced yet may be undone as well, but the files still fitted when it was made.
-    let known: Set<str> = Set.new()
-    for n in d.live.keys() { let _ = known.insert(n.clone()) }
-    for op in ops { if op is .Remove { path, .. } { let _ = known.insert(path.clone()) } }
     for op in ops {
         let lands = match style { 0 => false, 1 => true, _ => r.pick(2) == 0 }
         if lands { apply_dir(mut d.durable, op) }
     }
     d.live = d.durable.clone()
-    for (n, i) in d.live.entries() { if !known.contains(n) { d.returned += d.inodes[i].live.len() } }
+    d.boots += 1
     forget_files(mut d)
     drop_process(mut d)
     if d.recording {
@@ -406,6 +399,8 @@ pub layer SimDisk(): Disk, DiskCtl {
         }
     }
 
+    fn boot() -> str { std.sync.Shared.with_mutex(disk) { mut d => "boot ${d.boots}" } }
+
     fn arm(f: Fault, skip: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.armed = .Some((f, skip)) } }
     fn cut_after(n: u64, lands: bool) { std.sync.Shared.with_mutex(disk) { mut d => d.cut = .Some((n, lands)) } }
     fn disarm() -> bool {
@@ -425,7 +420,7 @@ pub layer SimDisk(): Disk, DiskCtl {
     fn restore(move i: SimImage) {
         std.sync.Shared.with_mutex(disk) { mut d => d = i.clone() }
     }
-    fn resize(capacity: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.capacity = capacity; d.returned = 0 } }
+    fn resize(capacity: u64) { std.sync.Shared.with_mutex(disk) { mut d => d.capacity = capacity } }
     fn handles() -> u64 {
         std.sync.Shared.with_mutex(disk) { mut d =>
             let n: u64 = 0

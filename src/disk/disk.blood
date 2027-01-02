@@ -33,4 +33,6 @@ pub shareable service Disk {
     fn sync_dir(dir: str) fails { IoError };
     /// Takes an exclusive lock, held until `close`. Fails at once if another process holds it.
     fn lock(path: str) -> FileId fails { IoError };
+    /// A name for the time since the machine was started, or "" if there is none to be had.
+    fn boot() -> str;
 }

@@ -61,6 +61,8 @@ BUGS = [
     ("DropHalfMade", "BUGS.md #7 and #8", "Storage", dict(storage, MaxRot=1), STORAGE[0], "", "NothingLost"),
     ("NoteBeforeSync", "planted", "Storage", storage, STORAGE[0], "", "RefusesOnlyDamage|NoteIsTrue"),
     ("IgnoreNote", "BUGS.md, damage reaching the end of the log", "Storage", dict(storage, MaxRot=1), STORAGE[0], "", "NothingLost"),
+    ("TrustAnyBoot", "planted", "Storage", storage, STORAGE[0], "", "AckedIsDurable|NoteIsTrue"),
+    ("ForgetBoot", "planted", "Storage", storage, STORAGE[0], "", "AckedIsDurable|NoteIsTrue"),
     ("TrustSnapshotName", "BUGS.md #5", "Storage", storage, STORAGE[0], "", "AckedIsDurable|NoteIsTrue"),
     ("AnswerEarly", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),
     ("AckBeforeSync", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),

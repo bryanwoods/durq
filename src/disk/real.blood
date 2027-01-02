@@ -109,6 +109,12 @@ pub layer RealDisk: Disk needs { std.sys.Fs, VfsCalls } {
         std.sys.Fs.remove(path) catch { e => fail io("remove", path, e) }
     }
     fn free(dir: str) -> u64 fails { IoError } { host_free(dir)? }
+    /// Linux only. Elsewhere recovery goes without.
+    fn boot() -> str {
+        let b: Vec<u8> = if std.os.linux() { std.sys.Fs.read("/proc/sys/kernel/random/boot_id") ?? [] } else { [] }
+        let s: Option<str> = try std.bytes.to_str(b)
+        "${(s ?? "").trim()}"
+    }
     fn sync_dir(dir: str) fails { IoError } {
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail io("sync_dir", dir, e) }
     }

@@ -89,6 +89,7 @@ def snapshot(data):
 
 
 NOTE = "/q/durable"
+BOOT = "/q/boot"
 
 
 def noted(data):
@@ -131,6 +132,8 @@ def storage_trace(events):
     out, size = [], {}
     for e in events:
         kind = e["e"]
+        if e.get("p") == BOOT:
+            continue  # Storage.tla allows for any outcome.
         if e.get("p") == NOTE:
             # Creating and syncing it changes nothing that a later event does not show.
             if kind == "append" and e["how"] == "ok":
@@ -155,6 +158,7 @@ def storage_trace(events):
         elif kind == "power":
             log = {p: bytes.fromhex(h) for p, h in e["disk"]}
             note = noted(log.pop(NOTE, b""))
+            log.pop(BOOT, None)
             size = {name(p): len(b) for p, b in log.items()}
             out.append(dict(e=kind, disk={name(p): content(p, b) for p, b in log.items()}, note=note))
         elif kind == "kill":
@@ -263,7 +267,7 @@ def commit_trace(events):
             out.append(dict(e="call", c=e["c"], id=calls[at]))
         elif e["e"] == "return":
             out.append(dict(e="return", c=e["c"], id=e["id"]))
-        elif e["e"] in ("append", "sync") and e["p"] != NOTE:
+        elif e["e"] in ("append", "sync") and e["p"] not in (NOTE, BOOT):
             got = [r[1] for r in records(bytes.fromhex(e["hex"]))]
             out.append(dict(e=e["e"], how=e["how"], last=max(got, default=0)))
     return out
