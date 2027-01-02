@@ -41,6 +41,8 @@ pub enum Canary {
     NoDiskReserve,
     TrustTail,
     TrustSnapshotName,
+    /// Delete a segment that was still being created, before looking at the one behind it.
+    DropHalfMade,
 }
 
 pub struct Machine { pub state: State, pub canary: Canary }

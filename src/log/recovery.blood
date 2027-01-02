@@ -65,7 +65,9 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
     }
 
     // A last segment with no complete header was being created when the crash hit. Its header is
-    // synced before any record goes in, so it holds nothing.
+    // synced before any record goes in, so it holds nothing, and it is finished here like any other last
+    // segment. It must not be deleted: it shows that the one before it was complete, and so that damage
+    // there is damage and no unfinished write.
     let last_bytes: Vec<u8> = []
     let may_be_torn = true
     if segments.len() > 0 {
@@ -73,15 +75,12 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
         let path = "$dir/${segment_name(last)}"
         last_bytes = durq.Disk.read_all(path)?
         if last_bytes.len() <= SEGMENT_HEAD && !segment_head_ok(last_bytes, last) {
-            durq.Disk.remove(path)?
-            let _ = segments.pop() ?? 0
-            // The segment before it was finished and synced first, so it gets no torn-tail allowance.
-            may_be_torn = false
-            last_bytes = []
-            if segments.len() > 0 {
-                let sealed = segments[segments.len() - 1]
-                last_bytes = durq.Disk.read_all("$dir/${segment_name(sealed)}")?
-            }
+            if canary is .DropHalfMade {
+                durq.Disk.remove(path)?
+                let _ = segments.pop() ?? 0
+                may_be_torn = false
+                last_bytes = if segments.len() > 0 { durq.Disk.read_all("$dir/${segment_name(segments[segments.len() - 1])}")? } else { [] }
+            } else { last_bytes = segment_head(last) }
         }
     }
 
@@ -151,7 +150,7 @@ pub fn recover(dir: str, canary: durq.core.Canary) -> Recovered needs { durq.Dis
         create_segment(dir, lsn, canary)?
     } else {
         let path = "$dir/${segment_name(segments[segments.len() - 1])}"
-        if canary is .TrustPageCache {
+        if canary is .TrustPageCache && durq.Disk.read_all(path)?.len() >= good {
             let f = durq.Disk.open_append(path)?
             durq.Disk.truncate(f, good)?
             durq.Disk.sync(f)?

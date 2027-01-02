@@ -181,8 +181,51 @@ test "damage before a half-created segment refuses to open" {
         assert opens()? == .Ok(8)
         durq.DiskCtl.restore(move before)
         durq.DiskCtl.restart()
-        durq.DiskCtl.rot(sealed, durq.log.SEGMENT_HEAD + 12)
-        assert opens()? is .Err(_)
+        // BUGS.md #7. Refusing must leave what the next start needs to refuse again.
+        let size = durq.Disk.read_all(sealed)?.len()
+        for at in [durq.log.SEGMENT_HEAD + 12, size - 1] {
+            let before = durq.DiskCtl.save()
+            durq.DiskCtl.rot(sealed, at)
+            for _ in 0..3u64 {
+                assert opens()? is .Err(_)
+                durq.DiskCtl.restart()
+            }
+            durq.DiskCtl.restore(move before)
+        }
+    }
+}
+
+/// BUGS.md #8. The fsync that should make the last change of a recovery durable fails and loses it, and
+/// only the process restarts. Whatever of the half-created segment comes back later, the log is sound.
+test "a half-created segment that comes back does not stop the queue" {
+    for skip in 0..4u64 {
+        provide { durq.SimDisk(), durq.SimTime() } {
+            fill()?
+            let f = durq.Disk.open_append("/q/${durq.log.segment_name(9)}")?
+            durq.Disk.sync(f)?
+            durq.Disk.sync_dir("/q")?
+            durq.Disk.close(f)
+            durq.DiskCtl.restart()
+            durq.DiskCtl.arm(.SyncDirDropsData, skip)
+            try { durq.Queue.open("/q", small())?.abandon() } catch { durq.IoError { .. } => {}, _ => ? }
+            let _ = durq.DiskCtl.disarm()
+            durq.DiskCtl.restart()
+            assert opens()? == .Ok(8)
+            for seed in 0..64u64 {
+                let before = durq.DiskCtl.save()
+                {
+                    // Room for one more batch in the same segment.
+                    let q = durq.Queue.open("/q", durq.Config { segment_bytes: 100000 })?
+                    defer q.abandon()
+                    durq.DiskCtl.arm(.Append, 0)
+                    let _ = q.submit_enqueue("a", [1u8, 2, 3], durq.EnqueueOpts {})?
+                    assert (try q.commit()) is .Err(_)
+                }
+                durq.DiskCtl.crash(seed)
+                assert opens()? is .Ok(_)
+                durq.DiskCtl.restore(move before)
+            }
+        }
     }
 }
 

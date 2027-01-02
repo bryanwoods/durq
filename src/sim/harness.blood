@@ -470,6 +470,15 @@ priv fn reopen(mut c: Run) -> Option<durq.Queue> needs { durq.Disk, durq.DiskCtl
     }
 }
 
+/// Whether the crash cut short the creation of the newest segment. Then the one before it is where damage
+/// is easiest to mistake for an unfinished write.
+priv fn half_made() -> bool needs { durq.Disk } {
+    let (segments, _) = durq.log.survey(durq.Disk.list(DIR) ?? [])
+    if segments.len() == 0 { return false }
+    let last = segments[segments.len() - 1]
+    !durq.log.segment_head_ok(durq.Disk.read_all("$DIR/${durq.log.segment_name(last)}") ?? [], last)
+}
+
 /// Damages acknowledged data that recovery needs: anywhere in a finished segment, anywhere before the
 /// last batch of the newest one, or anywhere in a snapshot whose older files are gone. The log must refuse to open.
 priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
@@ -482,23 +491,30 @@ priv fn try_rot(mut c: Run, seed: u64) needs { durq.Disk, durq.DiskCtl } {
         if size > 0 { expect_refusal(mut c, path, seed / 5 % size) }
         return
     }
-    let newest = seed % 2 == 0 || segments.len() == 1
+    let half_made = half_made()
+    let newest = segments.len() == 1 || (seed % 2 == 0 && !half_made)
     let victim = segments[segments.len() - (if newest { 1 } else { 2 })]
     if snapshots.len() > 0 && victim < snapshots[snapshots.len() - 1] { return }
     let path = "$DIR/${durq.log.segment_name(victim)}"
     let bytes: Vec<u8> = durq.Disk.read_all(path) ?? []
     let end = if newest { durq.log.last_batch(bytes, durq.log.SEGMENT_HEAD) ?? 0 } else { bytes.len() }
     if end <= durq.log.SEGMENT_HEAD { return }
-    expect_refusal(mut c, path, durq.log.SEGMENT_HEAD + seed / 2 % (end - durq.log.SEGMENT_HEAD))
+    let span = if half_made && !newest { std.num.min(40, end - durq.log.SEGMENT_HEAD) } else { end - durq.log.SEGMENT_HEAD }
+    expect_refusal(mut c, path, end - 1 - seed / 2 % span)
 }
 
 priv fn expect_refusal(mut c: Run, path: str, at: u64) needs { durq.Disk, durq.DiskCtl } {
     durq.DiskCtl.rot(path, at)
     c.tally.rotted += 1
     note(mut c, "    byte $at of $path rots")
-    let refused = try { durq.Queue.open(DIR, config(c))?.abandon(); false } catch {
-        durq.log.Corrupt { .. } => true,
-        durq.IoError { .. } => false,
+    // Twice, as a supervisor that restarts the server would.
+    let refused = true
+    for _ in 0..2u64 {
+        refused = refused && try { durq.Queue.open(DIR, config(c))?.abandon(); false } catch {
+            durq.log.Corrupt { .. } => true,
+            durq.IoError { .. } => false,
+        }
+        durq.DiskCtl.restart()
     }
     if !refused { violate(mut c, "I7", "opened a log with rotten acknowledged records") }
 }
@@ -509,7 +525,13 @@ priv fn recover(mut c: Run, how: Down) -> Option<durq.Queue> needs { durq.Disk, 
         .Crash { seed } | .CrashTwice { seed, .. } | .Rot { seed } => { durq.DiskCtl.crash(seed); c.tally.crashes += 1 },
         .Finished => return .None,
     }
-    if how is .Rot { seed } {
+    // A crash seldom leaves a half-created segment, so each one is used.
+    let rot: Option<u64> = match how {
+        .Rot { seed } => .Some(seed),
+        .Crash { seed } => if half_made() { .Some(durq.core.mix(seed, 2)) } else { .None },
+        _ => .None,
+    }
+    if rot is .Some(seed) {
         let before = durq.DiskCtl.save()
         try_rot(mut c, seed)
         durq.DiskCtl.restore(move before)

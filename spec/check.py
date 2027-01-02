@@ -58,6 +58,7 @@ BUGS = [
     ("HalfMadeForgives", "BUGS.md #1", "Storage", dict(storage, MaxRot=1), STORAGE[0], "", "NothingLost"),
     ("KeepBareMarker", "BUGS.md #3", "Storage", storage, STORAGE[0], "", "TailIsOneSegment|RefusesOnlyDamage|NothingLost|AckedIsDurable"),
     ("TrustTail", "BUGS.md, damage in the newest segment", "Storage", dict(storage, SegItems=6, MaxRot=1), STORAGE[0], "", "NothingLost"),
+    ("DropHalfMade", "BUGS.md #7 and #8", "Storage", dict(storage, MaxRot=1), STORAGE[0], "", "NothingLost"),
     ("TrustSnapshotName", "BUGS.md #5", "Storage", storage, STORAGE[0], "", "AckedIsDurable"),
     ("AnswerEarly", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),
     ("AckBeforeSync", "planted", "GroupCommit", commit, *COMMIT, "AckedIsDurable"),

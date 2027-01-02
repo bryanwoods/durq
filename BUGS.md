@@ -70,6 +70,32 @@ The README's system model says a failed fsync may have discarded data, and the s
 
 **Fix:** before recovery deletes anything, it copies the snapshot to a new file and renames that into place, and the room kept free on the disk allows for the copy (`recover` in `src/log/recovery.blood`, `needed` in `src/queue.blood`). A first idea, renaming the snapshot away and back, was wrong: TLC found that a kill between the two renames loses the snapshot. Regression test: "a snapshot whose name may not be durable does not replace the log".
 
+## 7. Refusing a damaged log once made the next start accept it
+
+- **Date:** 2027-01-01
+- **Token:** `sim1:91:drop-half-made:8,17,19-20,22-23,25,29-32,58-66,70-72,76,78-80,83,85,87-88,90-93,95,98-99,102-104,113-116`, on the commit that adds this entry. The planted bug `drop-half-made` is the old code
+- **Invariant:** I7. In `spec/Storage.tla`, `NothingLost`
+- **Trace:** shrunk to 45 steps: [failures/bug-007-seed-91.trace](failures/bug-007-seed-91.trace)
+- **Written by:** agent
+- **Affected:** 1.0.0
+
+This undid the fix for bug 1. A crash can leave the newest segment without a header. Recovery then knows that the segment before it was finished, so a bad last batch there is damage, and it refuses to open. But it had already deleted the unfinished segment. On the next start, the damaged segment was the newest one, its bad last batch passed for an unfinished write, and acknowledged jobs were dropped without a word. A supervisor that restarts the server would do this by itself.
+
+Two tests missed it, because neither the simulator nor the specification started the queue again after a refusal. The larger models, run for the first time, found it through a second power loss. The simulator now opens every damaged log twice, and places damage behind each half-created segment.
+
+**Fix:** recovery no longer deletes that segment. It finishes it, and the queue continues in it (`recover` in `src/log/recovery.blood`). Regression test: "damage before a half-created segment refuses to open".
+
+## 8. A deleted segment could come back and make a sound log look damaged
+
+- **Date:** 2027-01-01
+- **Found by:** the larger models of `spec/Storage.tla`, as `RefusesOnlyDamage`, in 37 states with three crashes and one failed fsync
+- **Written by:** agent
+- **Affected:** 1.0.0
+
+Recovery deleted a half-created segment as above, and the directory fsync that should have made this durable failed. If only the process restarted, the file looked gone and the queue ran on. A power loss could then bring it back beside a log whose last batch was unfinished, as is normal after a power loss. Recovery took the unfinished batch for damage and refused to open. No data was lost.
+
+**Fix:** the same as for bug 7: nothing is deleted. Regression test: "a half-created segment that comes back does not stop the queue".
+
 # Found by threads
 
 ## 6. A compaction beside the leader could leave callers waiting forever
@@ -95,4 +121,5 @@ The simulator missed these because of what it did not model: it is single-thread
 | With the disk filled by something else, a compaction that could not fit failed the queue | the same test | never start one that may not fit |
 | Callers could wait up to 633 ms, or 4 s without the batching window, for a 4 ms write, because newcomers kept taking the commit lock first | a load test | the leader wakes exactly the callers it settled |
 | After a disk failure the server kept running, answered 503 to everything and never said why | the full-disk test | it exits with the reason |
+| A snapshot with a correct checksum but an impossible number in it, such as a job id near 2^64, was accepted, and could stop the queue later | fuzzing the snapshot decoder | refuse values no history could produce |
 | A 1 MiB payload was refused over HTTP | `scripts/api.py` | raise the HTTP library's own body limit |

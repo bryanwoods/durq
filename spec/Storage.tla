@@ -129,6 +129,12 @@ Items(n) == files[live[Wal(n)]].cache
 SnapOk(n) == files[live[Snap(n)]].cache = <<<<"S", n>>>>
 HeadOk(n) == Len(Items(n)) > 0 /\ Items(n)[1] = <<"H", n>>
 
+\* A last segment without a whole header held nothing. It counts as an empty segment, and is not removed:
+\* it shows that the one before it was finished, which gets no allowance for an unfinished write.
+HalfMade == Names("wal") # {} /\ LET l == Max(Names("wal")) IN ~HeadOk(l) /\ Len(Items(l)) <= 1
+DropsHalfMade == Bug \in {"HalfMadeForgives", "DropHalfMade"}
+Parts(n) == IF HalfMade /\ n = Max(Names("wal")) /\ ~DropsHalfMade THEN <<<<"H", n>>>> ELSE Items(n)
+
 Marked(items, from) == \E k \in from..Len(items) : items[k][1] = "M"
 
 \* Reads segment items from position `at`. `bare` is a marker with no records after it yet.
@@ -148,7 +154,7 @@ RECURSIVE ScanFrom(_, _, _)
 ScanFrom(segs, lsn, recs) ==
   LET s == Min(segs)
       last == Cardinality(segs) = 1
-      r == IF (s # lsn /\ Bug # "SkipMiddle") \/ ~HeadOk(s) THEN [ok |-> FALSE] ELSE Scan(Items(s), 2, s, 0, recs, last)
+      r == IF (s # lsn /\ Bug # "SkipMiddle") \/ Len(Parts(s)) = 0 \/ Parts(s)[1] # <<"H", s>> THEN [ok |-> FALSE] ELSE Scan(Parts(s), 2, s, 0, recs, last)
   IN IF ~r.ok \/ last THEN r ELSE ScanFrom(segs \ {s}, r.lsn, r.recs)
 
 Look ==
@@ -249,13 +255,10 @@ Tmps == {n \in DOMAIN live : n[1] \in {"wal.tmp", "snap.tmp"}}
 Clean ==
   /\ At("down") /\ Tmps # {} /\ (\E n \in Tmps : Remove(n))
   /\ UNCHANGED prog /\ Same
-\* A last segment without a whole header held nothing. The one before it was finished, so it gets no
-\* allowance for an unfinished write.
-HalfMade == Names("wal") # {} /\ LET l == Max(Names("wal")) IN ~HeadOk(l) /\ Len(Items(l)) <= 1
 Pick ==
   /\ At("down") /\ Tmps = {}
   /\ base' = LET ok == {n \in Names("snap") : SnapOk(n)} IN IF ok = {} THEN 1 ELSE Max(ok)
-  /\ IF HalfMade
+  /\ IF HalfMade /\ DropsHalfMade
      THEN /\ Remove(Wal(Max(Names("wal")))) /\ torn' = (Bug = "HalfMadeForgives")
      ELSE /\ UNCHANGED disk /\ torn' = TRUE
   /\ Goto("read")
@@ -272,14 +275,14 @@ Read ==
 Last == Max(Names("wal"))
 TailOpen ==
   /\ At("tailopen")
-  /\ IF Bug = "TrustPageCache" THEN Cut(tail, good) /\ UNCHANGED tail /\ Goto("tailsync")
+  /\ IF Bug = "TrustPageCache" /\ ~HalfMade THEN Cut(tail, good) /\ UNCHANGED tail /\ Goto("tailsync")
      ELSE Open(WalTmp(Last)) /\ tail' = InoOf(WalTmp(Last)) /\ Goto("tailwrite")
   /\ UNCHANGED <<todo, next, batch, synced, acked, base, torn, good, got>> /\ Same
 TailWrite ==
-  /\ At("tailwrite") /\ Write(tail, SubSeq(Items(Last), 1, good)) /\ Goto("tailsync")
+  /\ At("tailwrite") /\ Write(tail, SubSeq(Parts(Last), 1, good)) /\ Goto("tailsync")
   /\ UNCHANGED <<todo, tail, next, batch, synced, acked, base, torn, good, got>> /\ Same
 TailSync ==
-  /\ At("tailsync") /\ Sync(tail) /\ Goto(IF Bug = "TrustPageCache" THEN "stale" ELSE "tailname")
+  /\ At("tailsync") /\ Sync(tail) /\ Goto(IF tail = live[Wal(Last)] THEN "stale" ELSE "tailname")
   /\ UNCHANGED <<todo, tail, next, batch, synced, acked, base, torn, good, got>> /\ Same
 TailName ==
   /\ At("tailname") /\ Rename(WalTmp(Last), Wal(Last), {tail}) /\ Goto("taildir")
@@ -335,7 +338,7 @@ Calls == {"create", "head", "headsync", "headdir", "append", "sync", "snapopen",
           "snapname", "snapdir", "drop", "down", "tailopen", "tailwrite", "tailsync", "tailname", "taildir",
           "stale", "copyopen", "copywrite", "copysync", "copyname", "copydir"}
 Written == CASE pc = "head" -> <<<<"H", next>>>> [] pc = "append" -> BatchItems
-             [] pc = "snapwrite" -> <<<<"S", next>>>> [] pc = "copywrite" -> <<<<"S", base>>>> [] pc = "tailwrite" -> SubSeq(Items(Last), 1, good)
+             [] pc = "snapwrite" -> <<<<"S", next>>>> [] pc = "copywrite" -> <<<<"S", base>>>> [] pc = "tailwrite" -> SubSeq(Parts(Last), 1, good)
              [] OTHER -> <<>>
 Target == IF pc \in {"snapwrite", "snapsync"} THEN live[SnapTmp(next)]
           ELSE IF pc \in {"copywrite", "copysync"} THEN live[SnapTmp(base)] ELSE tail
@@ -367,7 +370,7 @@ PowerLossTo(keep, content) ==
   IN /\ live' = n /\ dur' = n /\ dirops' = <<>>
      /\ files' = [i \in Range(n) |-> [cache |-> content[i], stable |-> content[i], pend |-> <<>>]]
 PowerLoss ==
-  /\ crashes < MaxCrashes /\ pc # "refused" /\ ~Fresh
+  /\ crashes < MaxCrashes /\ ~Fresh
   /\ \E keep \in SUBSET (1..Len(dirops)) :
        LET n == ApplyDirs(dur, dirops, keep)
            dirty == {i \in Range(n) : files[i].pend # <<>>}
@@ -377,13 +380,13 @@ PowerLoss ==
   /\ Forget
 \* Only the process dies. The page cache, and its opinion of what is clean, lives on.
 Kill ==
-  /\ crashes < MaxCrashes /\ pc # "refused" /\ ~Fresh
+  /\ crashes < MaxCrashes /\ ~Fresh
   /\ files' = Prune(files, live, dur, {d.ino : d \in Range(dirops)}) /\ UNCHANGED <<live, dur, dirops>> /\ Forget
 
 \* Acknowledged data decays while the queue is down: anything but the newest batch.
 LastMark(s) == Max({0} \cup {k \in 1..Len(s) : s[k][1] = "M"})
 Rot ==
-  /\ At("down") /\ rots < MaxRot /\ dirops = <<>> /\ rots' = rots + 1
+  /\ At("down") /\ rots < MaxRot /\ live = dur /\ dirops = <<>> /\ rots' = rots + 1
   /\ \E n \in DOMAIN live : n[1] \in {"wal", "snap"} /\
        LET s == files[live[n]].stable IN
        \E k \in 1..Len(s) :

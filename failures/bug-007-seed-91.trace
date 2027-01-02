@@ -1,0 +1,94 @@
+replay: durq sim --replay sim1:91:drop-half-made:8,17,19-20,22-23,25,29-32,58-66,70-72,76,78-80,83,85,87-88,90-93,95,98-99,102-104,113-116
+broke:  I7, opened a log with rotten acknowledged records
+shrunk: 10000 steps to 45 in 221 runs
+
+steps
+  8: enqueue on q0, 30 bytes, due in 0 s, 1 attempts, key k6
+  17: enqueue on q1, 6 bytes, due in 0 s, 2 attempts
+  19: enqueue on q1, 25 bytes, due in 3 s, 4 attempts
+  20: enqueue on q0, 29 bytes, due in 1 s, 1 attempts
+  22: commit
+  23: enqueue on q1, 21 bytes, due in 0 s, 3 attempts, key k1
+  25: 1 s pass
+  29: commit
+  30: enqueue on q0, 15 bytes, due in 4 s, 3 attempts
+  31: worker 2 leases up to 2 from q0 for 3 s
+  32: worker 0 leases up to 3 from q1 for 8 s
+  58: worker 1 acks
+  59: enqueue on q0, 3 bytes, due in 0 s, 1 attempts
+  60: commit
+  61: enqueue on q0, 9 bytes, due in 0 s, 1 attempts
+  62: commit
+  63: 2 s pass
+  64: enqueue on q1, 36 bytes, due in 0 s, 1 attempts
+  65: enqueue on q0, 3 bytes, due in 0 s, 1 attempts, key k5
+  66: commit
+  70: enqueue on q0, 36 bytes, due in 0 s, 2 attempts
+  71: worker 3 leases up to 3 from q0 for 1 s
+  72: worker 0 nacks
+  76: worker 0 acks
+  78: commit
+  79: a job is deleted
+  80: commit
+  83: 1 s pass
+  85: a job is deleted
+  87: commit
+  88: enqueue on q1, 38 bytes, due in 0 s, 2 attempts
+  90: worker 1 leases up to 3 from q1 for 2 s
+  91: 1 s pass
+  92: worker 2 leases up to 4 from q1 for 4 s
+  93: a job is deleted
+  95: 1 s pass
+  98: worker 1 acks
+  99: 2 s pass
+  102: enqueue on q1, 18 bytes, due in 1 s, 2 attempts
+  103: commit
+  104: worker 2 acks
+  113: a dead job gets 1 more attempts
+  114: enqueue on q1, 31 bytes, due in 0 s, 1 attempts
+  115: worker 1 leases up to 3 from q1 for 7 s
+  116: compact, and the power goes after 2 disk operations
+      the queue failed: append file 2: power went out
+      byte 1589 of /q/wal-00000000000000000001.seg rots
+  VIOLATION I7: opened a log with rotten acknowledged records
+
+disk
+  wal-00000000000000000001.seg: 37 records from 1, 1596 bytes, ok
+    1  enqueue job 1 on alpha, 30 bytes, run_at 1700000000000000000, max_attempts 1, key k6
+    2  enqueue job 2 on beta, 6 bytes, run_at 1700000000000000000, max_attempts 2
+    3  enqueue job 3 on beta, 25 bytes, run_at 1700000003000000000, max_attempts 4
+    4  enqueue job 4 on alpha, 29 bytes, run_at 1700000001000000000, max_attempts 1
+    5  enqueue job 5 on beta, 21 bytes, run_at 1700000000000000000, max_attempts 3, key k1
+    6  enqueue job 6 on alpha, 15 bytes, run_at 1700000005000000000, max_attempts 3
+    7  lease   job 1 attempt 1
+    8  lease   job 4 attempt 1
+    9  lease   job 2 attempt 1
+    10  lease   job 5 attempt 1
+    11  ack     job 1 attempt 1
+    12  enqueue job 7 on alpha, 3 bytes, run_at 1700000001000000000, max_attempts 1
+    13  enqueue job 8 on alpha, 9 bytes, run_at 1700000001000000000, max_attempts 1
+    14  enqueue job 9 on beta, 36 bytes, run_at 1700000003000000000, max_attempts 1
+    15  enqueue job 10 on alpha, 3 bytes, run_at 1700000003000000000, max_attempts 1, key k5
+    16  enqueue job 11 on alpha, 36 bytes, run_at 1700000003000000000, max_attempts 2
+    17  lease   job 7 attempt 1
+    18  lease   job 8 attempt 1
+    19  lease   job 10 attempt 1
+    20  nack    job 5 attempt 1, run_at 1700000004028980676
+    21  ack     job 2 attempt 1
+    22  drop    job 11
+    23  dead    job 4 attempt 1
+    24  dead    job 7 attempt 1
+    25  dead    job 8 attempt 1
+    26  dead    job 10 attempt 1
+    27  drop    job 10
+    28  enqueue job 12 on beta, 38 bytes, run_at 1700000004000000000, max_attempts 2
+    29  lease   job 3 attempt 1
+    30  lease   job 9 attempt 1
+    31  lease   job 12 attempt 1
+    32  lease   job 5 attempt 2
+    33  drop    job 6
+    34  nack    job 3 attempt 1, run_at 1700000007117959501
+    35  dead    job 9 attempt 1
+    36  nack    job 12 attempt 1, run_at 1700000007116412196
+    37  enqueue job 13 on beta, 18 bytes, run_at 1700000009000000000, max_attempts 2
+  wal-00000000000000000038.seg: no valid header

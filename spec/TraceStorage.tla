@@ -23,7 +23,7 @@ Call == CASE pc \in {"create", "snapopen", "tailopen", "copyopen"} -> "create"
           [] pc = "drop" -> (IF Replaced(next) # {} THEN "remove" ELSE "sync_dir")
           [] pc = "stale" -> (IF StaleSegs \cup StaleSnaps # {} THEN (IF todo \in {"safe", "stale-sync"} \/ base = 1 THEN "remove" ELSE "none")
                               ELSE IF todo = "stale-sync" THEN "sync_dir" ELSE "none")
-          [] pc = "down" -> (IF Tmps # {} \/ HalfMade THEN "remove" ELSE "none")
+          [] pc = "down" -> (IF Tmps # {} \/ (HalfMade /\ DropsHalfMade) THEN "remove" ELSE "none")
           [] OTHER -> "none"
 
 \* The call had the effect the event shows.
@@ -45,7 +45,7 @@ DiskCall ==
   /\ i' = i + 1
 
 Power ==
-  /\ E.e = "power" /\ i' = i + 1 /\ pc # "refused"
+  /\ E.e = "power" /\ i' = i + 1
   /\ \E keep \in SUBSET (1..Len(dirops)) :
        LET n == ApplyDirs(dur, dirops, keep) IN
        /\ DOMAIN n = DOMAIN E.disk
