@@ -13,6 +13,8 @@ e15dccda  src/core/backoff.blood  if base > BACKOFF_CAP_NS { base = BACKOFF_CAP_
 0662516a  src/core/state.blood  shift(mut s, id, .Leased, attempt, run_at, 1)
 296b561b  src/core/state.blood  max_attempts, phase: .Ready, deadline: 1,
 dd8fb455  src/core/state.blood  shift(mut s, id, .Dead, attempt, run_at, 1)
+214436c5  src/core/state.blood  shift(mut s, id, .Ready, attempt, run_at, 1)
+214436c5.1  src/core/state.blood  shift(mut s, id, .Ready, attempt, run_at, 1)
 e5729d42  src/core/state.blood  shift(mut s, t.id, if spent { Phase.Dead } else { Phase.Ready }, t.attempt, run_at, 1)
 e70fc3ab  src/log/snapshot.blood  let job = durq.core.Job { id, queue, key, payload, run_at, attempt, max_attempts, phase, deadline: 1 }
 2fce771c  src/core/state.blood  .Dead => { l.stats.dead += 1; l.dead.insert(due.id, false) },
@@ -35,6 +37,7 @@ d4cafc78  src/log/snapshot.blood  if b.len() < 4 { fail Torn { at: 1 } }
 
 # Refused by the next check instead, for another reason.
 12f054f2  src/log/snapshot.blood  if r.end - r.at <= 1 { fail Torn { at } }
+66a743b2  src/log/snapshot.blood  if r.end - r.at < 2 { fail Torn { at } }
 7e197437  src/log/snapshot.blood  if b.len() < 5 { fail Torn { at: 0 } }
 fe549860  src/log/snapshot.blood  if b.len() <= 4 { fail Torn { at: 0 } }
 bf02c8eb  src/log/recovery.blood  if segments.len() > 0 && segments[segments.len() - 1] >= durq.core.MAX_COUNT { fail Corrupt { file: segment_name(segments[segme...
@@ -64,3 +67,6 @@ a982ddfa  src/log/inspect.blood  if is_last && last_batch(bytes, at - 1) is .Non
 
 # Extending writes no record, and its caller got the token only after the lease was durable.
 cd20d544.4  src/queue.blood  ()
+
+# Only how much memory is set aside at first.
+6071e63b  src/log/snapshot.blood  let out = Vec.with_capacity<u8>(s.live_bytes + 257)

@@ -336,10 +336,16 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 2) * 3 // 4)) as pool:
         for (c, _), (n, w) in zip(parts, pool.map(work, parts)):
             tally[c] = (tally[c][0] + n, tally[c][1] + w)
+    # Some planted bugs need a rare failure to show, so look a little further before calling one missed.
+    used = {c: count for c in tally}
     for c, (n, wrong) in tally.items():
+        while a.canaries and not wrong and used[c] < 8 * count:
+            more, w = work((c, range(start + used[c], start + used[c] + 6)))
+            n, used[c] = n + more, used[c] + 6
+            wrong += w
         for w in wrong[:1 if a.canaries else 20]:
             print("  " + w[:300])
-        print(f"trace: {c}: {count} seeds, {n:,} events, {len(wrong)} complaints", flush=True)
+        print(f"trace: {c}: {used[c]} seeds, {n:,} events, {len(wrong)} complaints", flush=True)
     return 0 if all(bool(w) == a.canaries for _, w in tally.values()) else 1
 
 

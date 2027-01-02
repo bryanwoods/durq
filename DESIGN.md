@@ -106,19 +106,19 @@ Results over seeds 0 to 199 at 10,000 steps each. The seed counts were the same 
 | Planted bug | Seeds that caught it | Broke, judging by answers only |
 |---|---|---|
 | Answer before the fsync | 199 | I1 |
-| Don't fsync the directory after creating a segment | 193 | I1 |
-| Don't fsync the directory after renaming a snapshot | 69 | I1 |
-| Retry a failed fsync and carry on | 112 | I1 |
+| Don't fsync the directory after creating a segment | 189 | I1 |
+| Don't fsync the directory after renaming a snapshot | 68 | I1 |
+| Retry a failed fsync and carry on | 111 | I1 |
 | Accept a stale ack | 200 | I2 |
 | Don't log leases | 200 | I1, I4 |
-| Skip damage in the middle of the log | 100 | I7 |
+| Skip damage in the middle of the log | 99 | I7 |
 | Time leases by the wall clock | 200 | I1, I2, I3, I4, I5 |
-| Truncate the tail in place after a failed fsync | 119 | I1 |
+| Truncate the tail in place after a failed fsync | 117 | I1 |
 | Keep no room free on the disk | 28 | I1, I9 |
-| Trust a bad tail even when later batches follow it | 56 | I7 |
-| Trust a snapshot's name after a failed directory fsync | 12 | I1 |
-| Delete a half-created segment before reading the one behind it | 33 | I7 |
-| Note a batch as durable before its fsync | 67 | I1 |
+| Trust a bad tail even when later batches follow it | 57 | I7 |
+| Trust a snapshot's name after a failed directory fsync | 15 | I1 |
+| Delete a half-created segment before reading the one behind it | 27 | I7 |
+| Note a batch as durable before its fsync | 68 | I1 |
 | Ignore the note | 91 | I7 |
 
 ## Not checked
